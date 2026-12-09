@@ -30,6 +30,8 @@ object RobotAgent {
     const val TASK_RESUME_PATH = "/v1/task/resume"
     const val TASK_END_PATH = "/v1/task/end"
     const val ROUTINES_REPLACE_PATH = "/v1/routines/replace"
+    /** One routine kept on the robot itself, there after this phone has gone; the same id again updates it. */
+    const val ROUTINES_SAVE_PATH = "/v1/routines/save"
 
     /** What `task.controller` says for a routine started on the robot's own screen. */
     const val ROBOT_SCREEN = "robot-screen"
@@ -128,6 +130,8 @@ object RobotAgent {
             routinesSync = routines?.has("count") == true,
             routinesRev = routines?.optStringOrNull("rev"),
             deletedRoutineIds = routines?.optJSONArray("deletedIds")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf { id -> id.isNotBlank() } }.toSet() } ?: emptySet(),
+            // 2026-11-10: a robot with two lists holds each phone's apart, and its "rev" is this phone's own.
+            routinesPerPhone = routines?.has("phones") == true,
         )
     }.getOrNull()
 
@@ -182,9 +186,17 @@ object RobotAgent {
         java.security.MessageDigest.getInstance("SHA-256").digest(DisinfectionTask.listToJson(tasks).toByteArray())
             .take(8).joinToString("") { "%02x".format(it) }
 
-    /** POST /v1/routines/replace: this phone's whole list, in place of the last phone's. */
-    fun routinesReplaceJson(tasks: List<DisinfectionTask>, rev: String): String =
-        JSONObject().put("routines", org.json.JSONArray(DisinfectionTask.listToJson(tasks))).put("rev", rev).toString()
+    /**
+     * POST /v1/routines/replace: this phone's whole list. A robot with two lists shows it under "On [name]"
+     * while the phone is connected, apart from its own; an older one puts it in place of the last phone's.
+     */
+    fun routinesReplaceJson(tasks: List<DisinfectionTask>, rev: String, name: String? = null, controller: String? = null): String =
+        JSONObject().put("routines", org.json.JSONArray(DisinfectionTask.listToJson(tasks))).put("rev", rev)
+            .apply { name?.takeIf { it.isNotBlank() }?.let { put("name", it) }; controller?.let { put("controller", it) } }.toString()
+
+    /** POST /v1/routines/save: {task}. */
+    fun routineSaveJson(task: DisinfectionTask): String =
+        JSONObject().put("task", DisinfectionTask.toJson(task)).toString()
 
     fun parseReasons(body: String): List<String> = runCatching {
         val a = JSONObject(body).getJSONArray("reasons")
@@ -307,6 +319,11 @@ data class AgentStatus(
     /** The fingerprint of the list it has ([RobotAgent.routinesRev]); null: none, or changed since. */
     val routinesRev: String? = null,
     val deletedRoutineIds: Set<String> = emptySet(),
+    /**
+     * It keeps its own saved routines and each connected phone's apart (`routines.phones`): [routinesRev]
+     * is this phone's list, gone once the phone has been away. False: an older robot with one list for all.
+     */
+    val routinesPerPhone: Boolean = false,
 )
 
 /**

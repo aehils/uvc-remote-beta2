@@ -207,6 +207,8 @@ data class RemoteActions(
     val onSaveTask: (DisinfectionTask) -> Unit = {},
     val onAnswerDue: (Boolean) -> Unit = {},
     val onDeleteTask: (String) -> Unit = {},
+    /** "Save to robot": the routine kept on the robot itself, there after this phone has gone. */
+    val onSaveTaskToRobot: (String) -> Unit = {},
     val onStartTask: (String) -> Unit = {},
     val onSetDefaultTask: (String) -> Unit = {},
     val onStartRouteTest: () -> Unit = {},

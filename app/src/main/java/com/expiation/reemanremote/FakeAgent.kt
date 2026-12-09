@@ -52,6 +52,15 @@ class FakeAgent(
 
     var routinesCount = 0
     var routinesRev: String? = null
+    /** The name the phone sent with them, shown on the robot ("On <name>"). */
+    var routinesName: String? = null
+    /**
+     * A robot with two lists (2026-11-10): its own saved routines, and each phone's held apart, so
+     * `routines.rev` is this phone's and `routines.phones` is there. False: an older robot, one list.
+     */
+    var routinesPerPhone = true
+    /** Routines saved on the robot itself (`POST /v1/routines/save`), by id. */
+    val savedOnRobot = LinkedHashMap<String, DisinfectionTask>()
 
     private class Routine(
         val task: DisinfectionTask,
@@ -119,9 +128,16 @@ class FakeAgent(
                 if (ok) 200 to OK else 409 to NOT_OK
             }
             "POST ${RobotAgent.TASK_START_PATH}" -> startRoutine(json, now)
+            "POST ${RobotAgent.ROUTINES_SAVE_PATH}" -> runCatching {
+                DisinfectionTask.listFromJson("[" + org.json.JSONObject(json).getJSONObject("task") + "]").single()
+            }.getOrNull()?.takeIf { it.name.isNotEmpty() && it.stops.isNotEmpty() }?.let { t ->
+                savedOnRobot[t.id] = t
+                200 to """{"ok":true,"task":${DisinfectionTask.toJson(t)}}"""
+            } ?: (400 to """{"ok":false,"reasons":["A routine needs a name and a point"]}""")
             "POST ${RobotAgent.ROUTINES_REPLACE_PATH}" -> runCatching { org.json.JSONObject(json) }.getOrNull()?.takeIf { it.has("routines") }?.let { o ->
                 routinesCount = o.getJSONArray("routines").length()
                 routinesRev = o.optString("rev").ifBlank { null }
+                routinesName = o.optString("name").ifBlank { null }
                 200 to """{"ok":true,"count":$routinesCount,"rev":${routinesRev?.let { "\"$it\"" } ?: "null"}}"""
             } ?: (400 to """{"ok":false,"reasons":["routines is missing or can't be read"]}""")
             "POST ${RobotAgent.TASK_PAUSE_PATH}" -> 200 to """{"ok":true,"paused":${pauseRoutine(now)}}"""
@@ -273,7 +289,9 @@ class FakeAgent(
             """"charge":{"state":"${if (chargeWarning) "warning" else "ok"}","reason":${q(if (chargeWarning) "Battery low: going to charge" else null)},""" +
             """"lastResult":null,"warningMs":${if (chargeWarning) 30_000 else "null"},"lowBattery":$lowBattery,"unlocked":true},""" +
             """"task":${routineJson(now)},"lastReport":${lastReport ?: "null"},""" +
-            """"routines":{"unlocked":$routinesUnlocked,"phoneAwayCarriesOn":true,"count":$routinesCount,"rev":${q(routinesRev)}},""" +
+            """"routines":{"unlocked":$routinesUnlocked,"phoneAwayCarriesOn":true,""" + (if (!routinesPerPhone) """"count":$routinesCount,"rev":${q(routinesRev)}},"""
+                else """"count":${savedOnRobot.size},"saved":${savedOnRobot.size},"rev":${q(routinesRev)},"phones":[""" + (if (routinesRev == null) "" else
+                    """{"name":${q(routinesName)},"count":$routinesCount,"rev":${q(routinesRev)},"mine":true}""") + "]},") +
             """"faults":[${listOfNotNull("\"ESTOP\"".takeIf { estop() }, "\"PERSON\"".takeIf { person }).joinToString(",")}]}"""
     }
 

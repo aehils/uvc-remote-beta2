@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
             onRemoveWall = c::removeWall,
             onSaveTask = session::saveTask,
             onDeleteTask = session::deleteTask,
+            onSaveTaskToRobot = c::saveTaskToRobot,
             onStartTask = c::startTask,
             onSetDefaultTask = session::setDefaultTask,
             onStartRoute = c::startRoute,

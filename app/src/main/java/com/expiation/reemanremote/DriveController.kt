@@ -227,6 +227,9 @@ data class DemoStatus(
     val agentRoutines: Boolean = false,
 )
 
+/** How "Save to robot" went for routine [taskId]: [sending] while it goes, then [ok] or not, and [text] to show. */
+data class RobotSave(val taskId: String, val sending: Boolean, val ok: Boolean, val text: String)
+
 /** Everything the screen shows. Immutable; a new one is published on every change. */
 data class RemoteState(
     val demo: Boolean,
@@ -324,6 +327,8 @@ data class RemoteState(
     val routineIncomplete: TaskReport? = null,
     /** The Robot Controller (see [RobotAgent]); null for a robot never seen with one. */
     val agent: AgentView? = null,
+    /** The last "Save to robot" ([DriveController.saveTaskToRobot]): which routine, and how it went. */
+    val robotSave: RobotSave? = null,
     /** Why the UV lamps can't come on now, from the Robot Controller, or null. */
     val uvProblem: String? = null,
     /** The run in [uv] is timed by the Robot Controller, not by the phone. */
@@ -378,6 +383,9 @@ data class RemoteState(
 
     /** Saving the robot's spot as a point: connected, standing still, on a map, the existing names known, and no routine under way. */
     val canAddPoint: Boolean get() = connected && !busy && still && !mapping && points is Points.Loaded && !addingPoint && taskRun == null
+
+    /** A routine can be saved on the robot itself: its Robot Controller answers and keeps its own list apart from phones'. */
+    val canSaveToRobot: Boolean get() = agent?.reachable == true && agent.status?.routinesPerPhone == true
 
     /**
      * The drive interlock: connected, e-stop known and released, no step running, robot still,
@@ -506,6 +514,8 @@ class DriveController(
     robotName: String? = null,
     /** This phone, to the Robot Controller: only the phone that started a lamp run can renew its lease. */
     private val phoneId: String = "phone",
+    /** This phone's name, shown on the robot's screen over its routines ("On <name>"); null: the robot says "the connected phone". */
+    private val phoneName: String? = null,
     /**
      * Finds the Robot Controller (see [AgentFinder]): the robot's hostname, DEMO or not, and
      * the address it last answered at. Null: never search.
@@ -614,6 +624,9 @@ class DriveController(
     // This phone's routines owed to the Robot Controller: on every (re)connection and after each change (see [sendRoutines]).
     private var routinesOwed = true
     private var routinesSending = false
+    /** The list a robot turned away (4xx): not sent again until it changes, or the phone connects again. */
+    private var routinesRefusedRev: String? = null
+    private var robotSave: RobotSave? = null
     private var routinesSentAt = Long.MIN_VALUE / 2
     // The Robot Controller's MAP_CHANGING fault, last seen: when it clears, the map in use is read again at once.
     private var robotMapChanging = false
@@ -2412,7 +2425,7 @@ class DriveController(
         val status = if (r.ok) RobotAgent.parseState(r.body) else null
         val n = now()
         if (status != null) {
-            if (!agentReachable) routinesOwed = true
+            if (!agentReachable) { routinesOwed = true; routinesRefusedRev = null }
             if (!agentReachable) log(if (agentOkAt == 0L) "Connected to the Robot Controller" else "The Robot Controller answers again")
             agentReachable = true
             agentGaveUp = false
@@ -2697,7 +2710,7 @@ class DriveController(
     private fun keepToken(t: AgentTarget, token: String?) {
         t.api.token = token
         if (token == null) agentInfoAt = Long.MIN_VALUE / 2 // refused for want of a token: is pairing on now?
-        else routinesOwed = true // paired: what a token was refused for goes again
+        else { routinesOwed = true; routinesRefusedRev = null } // paired: what a token was refused for goes again
         if (t.inApp) { demoAgentToken = token; return }
         val n = robotName ?: return
         if (token == null) agentTokens.remove(n) else agentTokens[n] = token
@@ -2851,17 +2864,26 @@ class DriveController(
     }
 
     /**
-     * This phone's saved routines to the Robot Controller, so its own screen can start them: the
-     * whole list, in place of the last phone's. Only when owed (connected again, a routine saved or
-     * deleted, paired), never just because the lists differ, or two phones would take turns
-     * overwriting each other. Nothing goes when the robot already has this list (the same `rev`).
+     * This phone's saved routines to the Robot Controller, so its own screen can start them.
+     *
+     * A robot with two lists ([AgentStatus.routinesPerPhone], 2026-11-10) keeps them under "On
+     * <this phone>", apart from its own saved ones, until the phone has been away a while; its `rev`
+     * is this phone's own. So the list goes whenever that `rev` isn't this list's: connected again, a
+     * routine changed, or the robot let it go. No other phone's list is touched.
+     *
+     * An older robot keeps one phone's list, the last one sent: only when owed (connected again, a
+     * routine saved or deleted, paired), never just because the lists differ, or two phones would
+     * take turns overwriting each other. Nothing goes when the robot already has this list.
      */
     private fun sendRoutines(t: AgentTarget) {
         val s = agentStatus
         val at = now()
-        if (!routinesOwed || routinesSending || !agentReachable || s == null || !s.routinesSync || at - routinesSentAt < SETTING_RETRY_MS) return
+        if (routinesSending || !agentReachable || s == null || !s.routinesSync || at - routinesSentAt < SETTING_RETRY_MS) return
         val list = tasks
         val rev = RobotAgent.routinesRev(list)
+        if (s.routinesPerPhone) {
+            if (s.routinesRev == rev || routinesRefusedRev == rev) { routinesOwed = false; return }
+        } else if (!routinesOwed) return
         if (s.routinesRev == rev) {
             routinesOwed = false
             logDetail("routines: the robot has this phone's ${list.size} already")
@@ -2870,7 +2892,7 @@ class DriveController(
         routinesSending = true
         routinesSentAt = at
         scope.launch {
-            val r = t.api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(list, rev))
+            val r = t.api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(list, rev, phoneName, phoneId))
             routinesSending = false
             when {
                 r.ok -> {
@@ -2880,6 +2902,7 @@ class DriveController(
                 r.httpCode in 400..499 -> {
                     if (r.httpCode == 401) keepToken(t, null)
                     routinesOwed = false
+                    routinesRefusedRev = rev
                     log("Routines refused by the robot: " + RobotAgent.parseReasons(r.body).joinToString("; "))
                 }
                 else -> logDetail("routines not sent yet: ${r.error}")
@@ -3100,6 +3123,43 @@ class DriveController(
         log("Task \"${t.name}\" saved: ${t.stops.size} point(s), ${t.uvMinutes} min of UV")
         routinesOwed = true
         publish()
+    }
+
+    /**
+     * "Save to robot": the routine [id] kept on the robot itself (`POST /v1/routines/save`), under
+     * "Saved on this robot" on its screen, there after this phone has gone. Saving it again updates
+     * it there. Deleting it here leaves the robot's copy. Nothing moves.
+     */
+    fun saveTaskToRobot(id: String) {
+        val task = tasks.firstOrNull { it.id == id } ?: return
+        val t = agentTarget
+        if (robotSave?.sending == true) return
+        if (t == null || !agentReachable) {
+            robotSave = RobotSave(id, sending = false, ok = false, text = "Not connected to the robot.")
+            publish()
+            return
+        }
+        robotSave = RobotSave(id, sending = true, ok = false, text = "Saving on the robot…")
+        publish()
+        scope.launch {
+            val r = t.api.post(RobotAgent.ROUTINES_SAVE_PATH, RobotAgent.routineSaveJson(task))
+            robotSave = when {
+                r.ok -> {
+                    log("Saved on the robot: ${task.name}")
+                    RobotSave(id, sending = false, ok = true, text = "Saved on the robot")
+                }
+                r.httpCode == 401 -> {
+                    keepToken(t, null)
+                    RobotSave(id, sending = false, ok = false, text = "Pair this phone with the robot first.")
+                }
+                r.httpCode in 400..499 -> RobotAgent.parseReasons(r.body).joinToString("; ").let {
+                    log("Not saved on the robot: $it")
+                    RobotSave(id, sending = false, ok = false, text = it)
+                }
+                else -> RobotSave(id, sending = false, ok = false, text = "The robot didn't answer. Try again.")
+            }
+            publish()
+        }
     }
 
     /** Not the task under way. */
@@ -4031,6 +4091,7 @@ class DriveController(
         taskReport = taskReport,
         routineIncomplete = incompleteReport,
         agent = agentView(),
+        robotSave = robotSave,
         uvProblem = agentProblem(),
         uvByAgent = agentRun != null,
     )
