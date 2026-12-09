@@ -89,6 +89,7 @@ class RobotSession private constructor(private val app: Application) {
             search = ::searchWifi, robotName = prefs.getString(KEY_ROBOT_NAME, null),
             phoneId = phoneId(), phoneName = phoneName(), agentSearch = ::searchAgent, knownAgents = knownAgents(),
             agentTokens = agentTokens(), saveAgentToken = ::saveAgentToken,
+            agentStream = { address, token, clock -> AgentStream.open(address, token, clock) },
             activityLog = ActivityLog(java.io.File(app.filesDir, ActivityLog.FILE_NAME)),
         )
         val defaults = UvSettings()

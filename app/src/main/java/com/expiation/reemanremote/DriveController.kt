@@ -531,6 +531,12 @@ class DriveController(
     private val saveAgentToken: (hostname: String, token: String?) -> Unit = { _, _ -> },
     /** How the phone talks to a Robot Controller found at an address ("ip:port"); tests give fakes. */
     private val agentApi: (address: String) -> RobotApi = { RobotApi(it) },
+    /**
+     * Opens the Robot Controller's live stream ([AgentStream.open]); its states replace reading
+     * `/v1/state`, which goes on only while nothing fresh comes. Null (tests, by default): poll only.
+     * Never for the in-app DEMO fake.
+     */
+    private val agentStream: ((address: String, token: String?, clock: () -> Long) -> AgentFeed)? = null,
     /** The Activity log, saved to a file by the app (see [ActivityLog]); in memory only by default. */
     private val activityLog: ActivityLog = ActivityLog(),
 ) {
@@ -699,6 +705,13 @@ class DriveController(
     private var agentStatus: AgentStatus? = null
     private var agentReachable = false
     private var agentOkAt = 0L
+    // The live stream ([agentStream]) to [feedFor], opened with [feedToken]; reopened when either changes or it ends.
+    private var feed: AgentFeed? = null
+    private var feedFor: AgentTarget? = null
+    private var feedToken: String? = null
+    private var feedOpenedAt = Long.MIN_VALUE / 2
+    // The last state was pushed (true) or polled (false): logged when it changes.
+    private var feedInUse = false
     private var agentSetAt = 0L
     private var agentRun: AgentRun? = null
     private var agentSearchJob: Job? = null
@@ -2288,6 +2301,7 @@ class DriveController(
     private fun forgetAgent() {
         agentSearchJob?.cancel()
         agentSearchJob = null
+        closeStream()
         agentTarget = null
         agentInfo = null
         agentStatus = null
@@ -2302,8 +2316,8 @@ class DriveController(
 
     /**
      * Reads the Robot Controller about 5 times a second, and renews this phone's lease on its run every
-     * [AGENT_LEASE_MS]. Runs as long as [pollLoop], in the background too. A live stream will
-     * replace the reading here, and only here.
+     * [AGENT_LEASE_MS]. Runs as long as [pollLoop], in the background too. The state comes from the
+     * live stream when one is open ([keepStream]); `GET /v1/state` only while it isn't fresh.
      */
     private suspend fun agentLoop() = coroutineScope {
         launch {
@@ -2315,6 +2329,7 @@ class DriveController(
         while (isActive) {
             val started = now()
             maybeFindAgent()
+            agentTarget.let { if (it == null) closeStream() else keepStream(it) }
             agentTarget?.let {
                 readAgent(it)
                 sendLowBattery(it)
@@ -2322,6 +2337,32 @@ class DriveController(
             }
             delay((AGENT_POLL_MS - (now() - started)).coerceAtLeast(0))
         }
+    }
+
+    /**
+     * The live stream to [t], open when it can be: a real robot (not the in-app fake), opened again
+     * with the new token after pairing, and at most every [AGENT_STREAM_RETRY_MS] after one ends.
+     */
+    private fun keepStream(t: AgentTarget) {
+        val open = agentStream
+        if (open == null || t.inApp) return closeStream()
+        val token = t.api.token
+        val f = feed
+        if (f != null && f.isOpen && feedFor === t && feedToken == token) return
+        if (f != null && (feedFor !== t || feedToken != token)) closeStream()
+        val n = now()
+        if (n - feedOpenedAt < AGENT_STREAM_RETRY_MS) return
+        feed?.close()
+        feedOpenedAt = n
+        feedFor = t
+        feedToken = token
+        feed = open(t.address, token, now)
+    }
+
+    private fun closeStream() {
+        feed?.close()
+        feed = null
+        feedFor = null
     }
 
     /** Each renewal on its own: one stuck on bad Wi-Fi mustn't hold up the next. */
@@ -2386,6 +2427,7 @@ class DriveController(
     }
 
     private fun useAgent(t: AgentTarget, info: AgentInfo?) {
+        closeStream()
         agentTarget = t
         t.api.token = tokenFor(t)
         pairStep = PairStep.Idle
@@ -2420,10 +2462,18 @@ class DriveController(
             }
             if (info != null) agentInfo = info
         }
-        val r = t.api.get(RobotAgent.STATE_PATH)
+        // Pushed and fresh: that, read as of when it came (a state from before an ON's yes must not count
+        // as after it). Otherwise ask, as before the stream.
+        val pushed = feed?.takeIf { feedFor === t }?.latest?.takeIf { now() - it.at <= AGENT_STREAM_FRESH_MS }
+        val r = if (pushed != null) RobotApi.Result(true, 200, pushed.json, null) else t.api.get(RobotAgent.STATE_PATH)
         if (agentTarget !== t) return
+        val stateAt = pushed?.at ?: askedAt
         val status = if (r.ok) RobotAgent.parseState(r.body) else null
         val n = now()
+        if (status != null && (pushed != null) != feedInUse) {
+            feedInUse = pushed != null
+            logDetail(if (feedInUse) "Robot Controller: live stream" else "Robot Controller: reading its state (no stream)")
+        }
         if (status != null) {
             if (!agentReachable) { routinesOwed = true; routinesRefusedRev = null }
             if (!agentReachable) log(if (agentOkAt == 0L) "Connected to the Robot Controller" else "The Robot Controller answers again")
@@ -2438,7 +2488,7 @@ class DriveController(
                 modeStale = true // a map chosen on the robot's own screen: read the one in use now, not at the next round
                 log(if (changing) "The robot is changing its map" else "The robot's map change is over")
             }
-            onAgentStatus(status, askedAt)
+            onAgentStatus(status, stateAt)
         } else if (!agentReachable || n - agentOkAt >= AGENT_LOST_MS) {
             if (agentReachable) {
                 agentReachable = false
@@ -4234,6 +4284,8 @@ class DriveController(
 
         // ---- The Robot Controller (see RobotAgent).
         const val AGENT_POLL_MS = 200L              // its state, about 5 times a second
+        const val AGENT_STREAM_FRESH_MS = 1_000L    // a pushed state older than this: ask with GET /v1/state instead
+        const val AGENT_STREAM_RETRY_MS = 3_000L    // a stream that ended is opened again after this
         const val AGENT_LEASE_MS = 2_000L           // renewed this often; it gives up on the phone after 5 s
         const val AGENT_LOST_MS = 3_000L            // no answer this long: the run ends here too
         const val AGENT_SEARCH_MS = 10_000L         // looked for this often while it doesn't answer

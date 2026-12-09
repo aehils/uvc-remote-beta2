@@ -18,6 +18,8 @@ object RobotAgent {
 
     const val INFO_PATH = "/v1/info"
     const val STATE_PATH = "/v1/state"
+    /** The same state pushed about 5 times a second (WebSocket); see [AgentStream]. */
+    const val STREAM_PATH = "/v1/stream"
     const val LAMP_ON_PATH = "/v1/lamp/on"
     const val LAMP_OFF_PATH = "/v1/lamp/off"
     const val LEASE_PATH = "/v1/lease"
