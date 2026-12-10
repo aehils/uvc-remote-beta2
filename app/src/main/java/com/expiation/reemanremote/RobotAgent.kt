@@ -103,6 +103,8 @@ object RobotAgent {
         val charge = o.optJSONObject("charge")
         val task = o.optJSONObject("task")
         val routines = o.optJSONObject("routines")
+        // An agent from before 2026-11-10 has no "trip": nothing to show.
+        val trip = o.optJSONObject("trip")
         AgentStatus(
             api = o.optInt("api", 0),
             lamp = AgentLamp.of(lamp.getString("state")),
@@ -134,6 +136,7 @@ object RobotAgent {
             deletedRoutineIds = routines?.optJSONArray("deletedIds")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf { id -> id.isNotBlank() } }.toSet() } ?: emptySet(),
             // 2026-11-10: a robot with two lists holds each phone's apart, and its "rev" is this phone's own.
             routinesPerPhone = routines?.has("phones") == true,
+            trip = trip?.let { AgentTrip(it.optStringOrNull("goal"), it.optBoolean("toCharger", false), it.optStringOrNull("stoppedByEstop")) },
         )
     }.getOrNull()
 
@@ -326,7 +329,16 @@ data class AgentStatus(
      * is this phone's list, gone once the phone has been away. False: an older robot with one list for all.
      */
     val routinesPerPhone: Boolean = false,
+    /** The robot's trip, whoever sent it (this phone, another, or the robot's own screen); null from an older agent. */
+    val trip: AgentTrip? = null,
 )
+
+/**
+ * `trip` in /v1/state, from the robot's own navigation results. [goal]: the point it's driving to
+ * now; [toCharger]: on its way to the charger or docking; [stoppedByEstop]: the point a trip was
+ * going to when the e-stop ended it, until it's resumed or cancelled on the robot's screen.
+ */
+data class AgentTrip(val goal: String?, val toCharger: Boolean, val stoppedByEstop: String?)
 
 /**
  * `task` in /v1/state: a routine run by the robot itself. [stage] is the agent's word (`checking`,

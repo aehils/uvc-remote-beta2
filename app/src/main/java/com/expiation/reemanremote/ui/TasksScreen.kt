@@ -184,7 +184,12 @@ internal fun rightNow(state: RemoteState): Now {
         // R14: the Robot Controller sends it to charge by itself, after a warning.
         charge?.state == "going" -> Now(Tone.BUSY, "Going to charge", charge.reason?.takeIf { it != "Going to charge" })
         charge?.state == "warning" -> Now(Tone.BUSY, "About to go to charge", charge.reason)
-        !state.still -> Now(Tone.BUSY, "Moving", "Not from this phone")
+        // A trip this phone didn't send (the robot's screen, Resume, another phone): where it's going, as the robot says.
+        said?.trip?.toCharger == true -> Now(Tone.BUSY, "Going to the charger", NOT_THIS_PHONE)
+        said?.trip?.goal != null -> Now(Tone.BUSY, "On the way to ${said.trip.goal}", NOT_THIS_PHONE)
+        said?.trip?.stoppedByEstop != null -> Now(Tone.BUSY, "Trip stopped by the e-stop",
+            "Was going to ${said.trip.stoppedByEstop} · Resume or cancel it on the robot")
+        !state.still -> Now(Tone.BUSY, "Moving", NOT_THIS_PHONE)
         // Unknown controller state must not look ready while discovery retries.
         agent != null && agent.offline -> Now(Tone.OFFLINE, "Can't reach Robot Controller",
             "Check the robot screen and Wi-Fi, then tap Retry.", retry = true)
@@ -198,6 +203,8 @@ internal fun rightNow(state: RemoteState): Now {
         )
     }
 }
+
+private const val NOT_THIS_PHONE = "Not from this phone"
 
 /** Right Now with nothing going on: pairing first (nothing starts without it), then the last routine, the dock, the battery, ready. */
 private fun atRest(state: RemoteState, report: TaskReport?, battery: Int?): Now {

@@ -50,6 +50,11 @@ class FakeAgent(
     /** Tests: lamp ON answers this slowly (a weak head-unit link). */
     var lampOnDelayMs = 0L
 
+    /** The robot's own trip (`trip` in the state), as when its screen sent it: tests and DEMO set these. */
+    var tripGoal: String? = null
+    var tripToCharger = false
+    var tripStopped: String? = null
+
     var routinesCount = 0
     var routinesRev: String? = null
     /** The name the phone sent with them, shown on the robot ("On <name>"). */
@@ -286,6 +291,7 @@ class FakeAgent(
             """"ros":{"serial":true,"hostname":"${FakeRobot.HOSTNAME}"},"controller":${q(controller)},""" +
             """"voice":{"volume":$voiceVolume,"floor":${RobotAgent.VOICE_FLOOR}},""" +
             """"wifi":{"state":"idle","rssi":${if (weakWifi) -78 else -52},"mhz":5180,"weak":$weakWifi},""" +
+            """"trip":{"goal":${q(tripGoal)},"toCharger":$tripToCharger,"stoppedByEstop":${q(tripStopped)}},""" +
             """"charge":{"state":"${if (chargeWarning) "warning" else "ok"}","reason":${q(if (chargeWarning) "Battery low: going to charge" else null)},""" +
             """"lastResult":null,"warningMs":${if (chargeWarning) 30_000 else "null"},"lowBattery":$lowBattery,"unlocked":true},""" +
             """"task":${routineJson(now)},"lastReport":${lastReport ?: "null"},""" +
