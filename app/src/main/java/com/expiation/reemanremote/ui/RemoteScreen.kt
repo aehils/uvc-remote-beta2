@@ -141,6 +141,7 @@ import com.expiation.reemanremote.Tracking
 import com.expiation.reemanremote.Uv
 import com.expiation.reemanremote.Wall
 import com.expiation.reemanremote.TaskReport
+import com.expiation.reemanremote.TripPause
 import com.expiation.reemanremote.UvSettings
 import com.expiation.reemanremote.Waypoint
 import java.util.Locale
@@ -167,6 +168,9 @@ data class RemoteActions(
     val onUndock: () -> Unit = {},
     /** Look for the Robot Controller again, after it couldn't be reached. */
     val onRetryAgent: () -> Unit = {},
+    /** The Trip paused pop-up's Resume now and Cancel trip (see [DriveController.resumePausedTrip]). */
+    val onCancelTrip: () -> Unit = {},
+    val onResumeTrip: () -> Unit = {},
     val onStopDisinfection: () -> Unit = {},
     val onSwitchLampsOn: (Int) -> Unit = {},
     val onDismissAlert: () -> Unit = {},
@@ -207,6 +211,8 @@ data class RemoteActions(
     val onSaveTask: (DisinfectionTask) -> Unit = {},
     val onAnswerDue: (Boolean) -> Unit = {},
     val onDeleteTask: (String) -> Unit = {},
+    /** "Save to robot": the routine kept on the robot itself, there after this phone has gone. */
+    val onSaveTaskToRobot: (String) -> Unit = {},
     val onStartTask: (String) -> Unit = {},
     val onSetDefaultTask: (String) -> Unit = {},
     val onStartRouteTest: () -> Unit = {},
@@ -429,6 +435,8 @@ private fun MainPage(
     BackHandler(enabled = mapOpen, onBack = closeMap)
     fun tabItem(t: Tab) = DockItem(t.icon, t.label, selectedIcon = t.selectedIcon, selected = tab == t, isTab = true) { onTabChange(t) }
     val stop = DockStop(moving = state.busy || !state.still, onStop = actions.onStop)
+
+    state.tripPause?.let { TripPausedDialog(it, actions.onResumeTrip, actions.onCancelTrip) }
 
     Scaffold(
         topBar = {
@@ -2672,5 +2680,41 @@ private fun RoutineIncompleteDialog(r: TaskReport, onOk: () -> Unit, onSeeReport
         },
         confirmButton = { TextButton(onClick = onOk) { Text("OK") } },
         dismissButton = { TextButton(onClick = onSeeReport) { Text("See report") } },
+    )
+}
+
+/**
+ * Over whatever page is open: the e-stop stopped the robot's trip and has been released. The
+ * trip carries on by itself when the bar runs out; the bar shrinks smoothly with no numbers, so
+ * it's plain that waiting means going on. [DriveController] keeps the time, so the bar only
+ * shows it.
+ */
+@Composable
+private fun TripPausedDialog(pause: TripPause, onResume: () -> Unit, onCancel: () -> Unit) {
+    val total = (pause.endsAt - pause.startedAt).coerceAtLeast(1L)
+    val left = remember(pause) { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(pause) {
+        val now = System.currentTimeMillis()
+        val remaining = (pause.endsAtWall - now).coerceIn(0L, total)
+        left.snapTo(remaining.toFloat() / total)
+        left.animateTo(0f, tween(durationMillis = remaining.toInt(), easing = androidx.compose.animation.core.LinearEasing))
+    }
+    AlertDialog(
+        onDismissRequest = {}, // a choice, or the bar running out: never a tap beside it
+        title = { Text("Trip paused") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("The emergency stop paused the robot on its way to ${pause.goal}. It carries on by itself when the bar runs out.",
+                    style = MaterialTheme.typography.bodyMedium)
+                LinearProgressIndicator(
+                    progress = { left.value },
+                    modifier = Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(5.dp)),
+                    drawStopIndicator = {},
+                    gapSize = 0.dp,
+                )
+            }
+        },
+        confirmButton = { Button(onResume) { Text("Resume now") } },
+        dismissButton = { OutlinedButton(onCancel) { Text("Cancel trip") } },
     )
 }

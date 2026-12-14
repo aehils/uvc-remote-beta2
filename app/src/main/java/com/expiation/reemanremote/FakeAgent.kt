@@ -50,8 +50,26 @@ class FakeAgent(
     /** Tests: lamp ON answers this slowly (a weak head-unit link). */
     var lampOnDelayMs = 0L
 
+    /** The robot's own trip (`trip` in the state), as when its screen sent it: tests and DEMO set these. */
+    var tripGoal: String? = null
+    var tripToCharger = false
+    var tripStopped: String? = null
+    /** [tripStopped] was a phone's STOP, not the e-stop. */
+    var tripStoppedByPhone = false
+    /** Each trip Cancel and Resume a phone sent, in order (tests). */
+    val tripCalls = mutableListOf<String>()
+
     var routinesCount = 0
     var routinesRev: String? = null
+    /** The name the phone sent with them, shown on the robot ("On <name>"). */
+    var routinesName: String? = null
+    /**
+     * A robot with two lists (2026-11-10): its own saved routines, and each phone's held apart, so
+     * `routines.rev` is this phone's and `routines.phones` is there. False: an older robot, one list.
+     */
+    var routinesPerPhone = true
+    /** Routines saved on the robot itself (`POST /v1/routines/save`), by id. */
+    val savedOnRobot = LinkedHashMap<String, DisinfectionTask>()
 
     private class Routine(
         val task: DisinfectionTask,
@@ -119,9 +137,16 @@ class FakeAgent(
                 if (ok) 200 to OK else 409 to NOT_OK
             }
             "POST ${RobotAgent.TASK_START_PATH}" -> startRoutine(json, now)
+            "POST ${RobotAgent.ROUTINES_SAVE_PATH}" -> runCatching {
+                DisinfectionTask.listFromJson("[" + org.json.JSONObject(json).getJSONObject("task") + "]").single()
+            }.getOrNull()?.takeIf { it.name.isNotEmpty() && it.stops.isNotEmpty() }?.let { t ->
+                savedOnRobot[t.id] = t
+                200 to """{"ok":true,"task":${DisinfectionTask.toJson(t)}}"""
+            } ?: (400 to """{"ok":false,"reasons":["A routine needs a name and a point"]}""")
             "POST ${RobotAgent.ROUTINES_REPLACE_PATH}" -> runCatching { org.json.JSONObject(json) }.getOrNull()?.takeIf { it.has("routines") }?.let { o ->
                 routinesCount = o.getJSONArray("routines").length()
                 routinesRev = o.optString("rev").ifBlank { null }
+                routinesName = o.optString("name").ifBlank { null }
                 200 to """{"ok":true,"count":$routinesCount,"rev":${routinesRev?.let { "\"$it\"" } ?: "null"}}"""
             } ?: (400 to """{"ok":false,"reasons":["routines is missing or can't be read"]}""")
             "POST ${RobotAgent.TASK_PAUSE_PATH}" -> 200 to """{"ok":true,"paused":${pauseRoutine(now)}}"""
@@ -136,9 +161,19 @@ class FakeAgent(
                 if (lamp != Lamp.Off) 409 to """{"ok":false,"reasons":["Not while the lamps are running"]}"""
                 else { voiceTests++; 200 to """{"ok":true,"reasons":[]}""" }
             "POST ${RobotAgent.STOP_PATH}" -> {
+                // As the Robot Controller does: a trip it interrupts (or the e-stop stopped) is now stopped by the phone,
+                // unless the e-stop is down (phones send STOP when they see it pressed: that stop stays the e-stop's).
+                if (!estop()) (tripGoal ?: tripStopped)?.let { tripStopped = it; tripStoppedByPhone = true; tripGoal = null; tripToCharger = false }
                 off("Stopped from a phone: " + (str(json, "reason") ?: "no reason given"))
                 endRoutine("STOP pressed", now)
                 200 to OK
+            }
+            "POST ${RobotAgent.TRIP_CANCEL_PATH}" ->
+                if (tripGoal == null && tripStopped == null && !tripToCharger && !chargeWarning) 409 to """{"ok":false,"reasons":["The robot has no trip to cancel."]}"""
+                else { tripGoal = null; tripToCharger = false; tripStopped = null; tripStoppedByPhone = false; chargeWarning = false; tripCalls += "cancel"; 200 to OK }
+            "POST ${RobotAgent.TRIP_RESUME_PATH}" -> when (val goal = tripStopped) {
+                null -> 409 to """{"ok":false,"reasons":["There is no stopped trip to resume."]}"""
+                else -> if (estop()) 409 to """{"ok":false,"reasons":["Emergency stop pressed"]}""" else { tripStopped = null; tripStoppedByPhone = false; tripGoal = goal; tripToCharger = goal.contains("charg"); tripCalls += "resume"; 200 to OK }
             }
             "POST ${RobotAgent.LAMP_OFF_PATH}" -> {
                 off("Stopped from a phone: " + (str(json, "reason") ?: "no reason given"))
@@ -270,10 +305,13 @@ class FakeAgent(
             """"ros":{"serial":true,"hostname":"${FakeRobot.HOSTNAME}"},"controller":${q(controller)},""" +
             """"voice":{"volume":$voiceVolume,"floor":${RobotAgent.VOICE_FLOOR}},""" +
             """"wifi":{"state":"idle","rssi":${if (weakWifi) -78 else -52},"mhz":5180,"weak":$weakWifi},""" +
+            """"trip":{"goal":${q(tripGoal)},"toCharger":$tripToCharger,"stoppedByEstop":${q(tripStopped.takeIf { !tripStoppedByPhone })},"stoppedByPhone":${q(tripStopped.takeIf { tripStoppedByPhone })}},""" +
             """"charge":{"state":"${if (chargeWarning) "warning" else "ok"}","reason":${q(if (chargeWarning) "Battery low: going to charge" else null)},""" +
             """"lastResult":null,"warningMs":${if (chargeWarning) 30_000 else "null"},"lowBattery":$lowBattery,"unlocked":true},""" +
             """"task":${routineJson(now)},"lastReport":${lastReport ?: "null"},""" +
-            """"routines":{"unlocked":$routinesUnlocked,"phoneAwayCarriesOn":true,"count":$routinesCount,"rev":${q(routinesRev)}},""" +
+            """"routines":{"unlocked":$routinesUnlocked,"phoneAwayCarriesOn":true,""" + (if (!routinesPerPhone) """"count":$routinesCount,"rev":${q(routinesRev)}},"""
+                else """"count":${savedOnRobot.size},"saved":${savedOnRobot.size},"rev":${q(routinesRev)},"phones":[""" + (if (routinesRev == null) "" else
+                    """{"name":${q(routinesName)},"count":$routinesCount,"rev":${q(routinesRev)},"mine":true}""") + "]},") +
             """"faults":[${listOfNotNull("\"ESTOP\"".takeIf { estop() }, "\"PERSON\"".takeIf { person }).joinToString(",")}]}"""
     }
 
@@ -403,6 +441,6 @@ class FakeAgent(
         const val FRONT = 0x04
         const val CODE_MS = 5 * 60_000L
         val NEEDS_TOKEN = setOf("POST ${RobotAgent.LAMP_ON_PATH}", "POST ${RobotAgent.LEASE_PATH}",
-            "POST ${RobotAgent.SETTINGS_PATH}", "POST ${RobotAgent.VOICE_TEST_PATH}")
+            "POST ${RobotAgent.SETTINGS_PATH}", "POST ${RobotAgent.VOICE_TEST_PATH}", "POST ${RobotAgent.TRIP_RESUME_PATH}")
     }
 }

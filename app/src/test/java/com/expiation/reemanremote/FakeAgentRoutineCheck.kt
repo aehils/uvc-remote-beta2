@@ -22,7 +22,10 @@ class FakeAgentRoutineCheck {
 
     private fun say(line: String) = println("[routine check] $line")
 
-    /** The phone's list, in the phone's own JSON, is what the robot keeps for its screen, with its fingerprint. */
+    /**
+     * The phone's list, in the phone's own JSON, is kept on the robot as this phone's own (`phones`,
+     * `mine`), beside the robot's saved routines, with its fingerprint and name.
+     */
     @Test
     fun thePhonesRoutinesReachTheRobotAndItsFingerprintShows() = runBlocking {
         assumeTrue("AGENT_URL not set", address != null)
@@ -32,14 +35,18 @@ class FakeAgentRoutineCheck {
             DisinfectionTask("check-b", "Ward B", listOf(TaskStop("Bed 2", 1))),
         )
         val rev = RobotAgent.routinesRev(tasks)
-        val r = api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(tasks, rev))
+        val r = api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(tasks, rev, "Check phone"))
         say("replace: ${r.httpCode} ${r.body}")
         assertTrue(r.body, r.ok)
         val s = RobotAgent.parseState(api.get(RobotAgent.STATE_PATH).body)!!
         assertTrue(s.routinesSync)
         assertEquals(rev, s.routinesRev)
-        val back = DisinfectionTask.listFromJson(org.json.JSONObject(api.get("/v1/routines").body).getJSONArray("routines").toString())
-        assertEquals(tasks.map { it.coerced() }, back)
+        val all = org.json.JSONObject(api.get("/v1/routines").body)
+        val phones = all.getJSONArray("phones")
+        val mine = (0 until phones.length()).map { phones.getJSONObject(it) }.single { it.optBoolean("mine") }
+        assertEquals("Check phone", mine.optString("name"))
+        assertEquals(tasks.map { it.coerced() }, DisinfectionTask.listFromJson(mine.getJSONArray("routines").toString()))
+        assertTrue("not the robot's saved list", DisinfectionTask.listFromJson(all.getJSONArray("routines").toString()).none { it.id.startsWith("check-") })
         assertTrue(api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(emptyList(), RobotAgent.routinesRev(emptyList()))).ok)
     }
 

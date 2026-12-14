@@ -87,8 +87,9 @@ class RobotSession private constructor(private val app: Application) {
         controller = DriveController(
             scope, RobotApi(host), FakeRobot(withAgent = true), demo,
             search = ::searchWifi, robotName = prefs.getString(KEY_ROBOT_NAME, null),
-            phoneId = phoneId(), agentSearch = ::searchAgent, knownAgents = knownAgents(),
+            phoneId = phoneId(), phoneName = phoneName(), agentSearch = ::searchAgent, knownAgents = knownAgents(),
             agentTokens = agentTokens(), saveAgentToken = ::saveAgentToken,
+            agentStream = { address, token, clock -> AgentStream.open(address, token, clock) },
             activityLog = ActivityLog(java.io.File(app.filesDir, ActivityLog.FILE_NAME)),
         )
         val defaults = UvSettings()
@@ -256,6 +257,11 @@ class RobotSession private constructor(private val app: Application) {
     }
 
     /** This phone's name to the Robot Controller, made up once. */
+    /** What the phone is called (Settings → About → Device name), else its model: shown on the robot over its routines. */
+    private fun phoneName(): String? = runCatching {
+        android.provider.Settings.Global.getString(app.contentResolver, android.provider.Settings.Global.DEVICE_NAME)
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL?.takeIf { it.isNotBlank() }
+
     private fun phoneId(): String = prefs.getString(KEY_PHONE_ID, null)
         ?: ("phone-" + java.util.UUID.randomUUID().toString().take(8)).also { prefs.edit().putString(KEY_PHONE_ID, it).apply() }
 

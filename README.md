@@ -488,6 +488,8 @@ and **USB debugging**, plug it in, allow the prompt, then press **Run**. For an 
 JAVA_HOME=~/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home ./gradlew testDebugUnitTest assembleDebug
 ```
 
+**For phones you hand over, build `assembleRelease`**, signed with the `remote` key from the release keystore (never this Mac's debug key): set-up and the one-time move off the debug key are in the agent repo's `docs/RELEASE_SIGNING.md`. Without the key, release builds come out unsigned.
+
 The unit tests run in virtual time against the simulated robot and cover the simulator and the
 drive rules end to end: interlocks, the step lock, STOP, e-stop, Wi-Fi loss, hold-to-drive
 (the speed only changes at the ramp's rate), docking, trips, adding points, UV runs, and maps
