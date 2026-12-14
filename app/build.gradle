@@ -20,8 +20,8 @@ android {
         applicationId 'com.expiation.reemanremote'
         minSdk 24          // Android 7.0 and newer
         targetSdk 34
-        versionCode 3
-        versionName '0.3-beta'
+        versionCode 4
+        versionName '0.4-beta'
     }
 
     signingConfigs {
