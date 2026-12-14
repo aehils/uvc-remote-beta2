@@ -40,8 +40,8 @@ class FakeAgent(
     /** The robot is about to set off for its charger by itself (DEMO controls). */
     var chargeWarning = false
 
-    /** Routines run on the robot (its lock file; DEMO controls). Off: the phone runs them, as before. */
-    var routinesUnlocked = false
+    /** Routines run on the robot, as on every real one; off: its `tasks_locked` file (tests). */
+    var routinesUnlocked = true
 
     /** The routines a phone handed over (`POST /v1/routines/replace`): how many, and their fingerprint. */
     /** Tests: the next this many lamp ONs are refused as the real one does while the robot settles. */
@@ -82,6 +82,8 @@ class FakeAgent(
         var uvLeftMs: Long? = null,
         var awaySince: Long? = null,
         var awayMs: Long = 0,
+        /** Movement that paused this stop's lamps, as the real one counts it for the report. */
+        var personPauses: Int = 0,
         val results: MutableList<StopResult> = mutableListOf(),
     ) {
         val stop: TaskStop get() = task.stops[index]
@@ -195,7 +197,7 @@ class FakeAgent(
         lastSeenAt = now
         when (val l = lamp) {
             is Lamp.Countdown -> seenInRunAt = now
-            is Lamp.On -> { setLamps(false); seenInRunAt = now; lamp = Lamp.Person((l.endsAt - now).coerceAtLeast(0), now + CLEAR_MS, held = false) }
+            is Lamp.On -> { setLamps(false); seenInRunAt = now; if (routineLamp != null) routine?.let { it.personPauses++ }; lamp = Lamp.Person((l.endsAt - now).coerceAtLeast(0), now + CLEAR_MS, held = false) }
             is Lamp.Person -> { seenInRunAt = now; lamp = l.copy(clearAt = now + if (l.held) QUIET_MS else CLEAR_MS) }
             Lamp.Off -> {}
         }
@@ -210,7 +212,7 @@ class FakeAgent(
         seenInRunAt = null
         weakWifi = false
         chargeWarning = false
-        routinesUnlocked = false
+        routinesUnlocked = true
         routine = null
         routineLamp = null
         lastReport = null
@@ -352,7 +354,8 @@ class FakeAgent(
             "disinfecting" -> if (lamp == Lamp.Off) {
                 routineLamp = null
                 if (lastOffReason == RobotAgent.TIME_UP) {
-                    r.results += StopResult(r.round, r.stop.point, StopOutcome.DONE, r.uvLeftMs ?: (r.stop.minutes * 60_000L))
+                    r.results += StopResult(r.round, r.stop.point, StopOutcome.DONE, r.uvLeftMs ?: (r.stop.minutes * 60_000L), r.personPauses)
+                    r.personPauses = 0
                     r.uvLeftMs = null
                     nextStop(r, now)
                 } else endRoutine(lastOffReason ?: "lamps off", now)

@@ -113,6 +113,33 @@ class AgentStreamTest {
         }
     }
 
+    @Test fun closingSaysGoodbyeToTheRobot() {
+        ServerSocket(0).use { server ->
+            val goodbye = java.util.concurrent.CountDownLatch(1)
+            Thread {
+                server.accept().use { s ->
+                    val input = BufferedInputStream(s.getInputStream())
+                    val key = Ws.readHead(input).split("\r\n").first { it.startsWith("Sec-WebSocket-Key:") }.substringAfter(':').trim()
+                    val out = s.getOutputStream()
+                    out.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${Ws.accept(key)}\r\n\r\n".toByteArray())
+                    out.write(plain(Ws.TEXT, "{}")); out.flush()
+                    // A masked close frame, code 1000.
+                    val b0 = input.read(); val b1 = input.read()
+                    val mask = ByteArray(4).also { input.read(it) }
+                    val p = ByteArray(b1 and 0x7F).also { input.read(it) }.mapIndexed { i, b -> (b.toInt() xor mask[i % 4].toInt()) and 0xFF }
+                    if (b0 == 0x88 && b1 and 0x80 != 0 && p == listOf(0x03, 0xE8)) goodbye.countDown()
+                }
+            }.apply { isDaemon = true; start() }
+            val feed = AgentStream.openUnchecked("127.0.0.1:${server.localPort}", null, { System.currentTimeMillis() })
+            val until = System.currentTimeMillis() + 3_000
+            while (feed.latest == null && System.currentTimeMillis() < until) Thread.sleep(20)
+            assertNotNull(feed.latest)
+            feed.close()
+            assertFalse("ended at once", feed.isOpen)
+            assertTrue("the robot was told", goodbye.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
     /**
      * Not part of the normal run (skipped without AGENT_URL): the client against the agent repository's
      * own server, to check the two sides of the handshake and framing agree.

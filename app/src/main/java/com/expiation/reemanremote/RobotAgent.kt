@@ -71,6 +71,8 @@ object RobotAgent {
         "NO_POSE" to "No position from the robot",
         "MAP_CHANGING" to "A map change is in progress",
         "PERSON" to "Someone moved nearby",
+        "CHARGE_TRIP" to "The robot is going to charge",
+        "SCREEN_DRIVE" to "The robot is being driven from its screen",
     )
 
     /** The person sensor's four domes, one bit each, left and right as you face the robot's screen. */
@@ -186,7 +188,6 @@ object RobotAgent {
             .put("controller", controller)
             .toString()
 
-    /** The reasons in a refusal (409), fit to show; the whole body if it has none. */
     /**
      * The fingerprint of this phone's routines, sent with them and shown back in the state
      * (`routines.rev`): when it matches on connect, the robot already has them and nothing is sent.
@@ -207,6 +208,7 @@ object RobotAgent {
     fun routineSaveJson(task: DisinfectionTask): String =
         JSONObject().put("task", DisinfectionTask.toJson(task)).toString()
 
+    /** The reasons in a refusal (409), fit to show; the whole body if it has none. */
     fun parseReasons(body: String): List<String> = runCatching {
         val a = JSONObject(body).getJSONArray("reasons")
         (0 until a.length()).map { a.getString(it) }

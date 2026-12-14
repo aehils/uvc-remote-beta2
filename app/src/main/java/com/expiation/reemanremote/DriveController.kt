@@ -223,8 +223,6 @@ data class DemoStatus(
     val agentWifiWeak: Boolean = false,
     /** It is about to send the robot to charge. */
     val agentChargeWarning: Boolean = false,
-    /** Routines run on the robot, not on the phone. */
-    val agentRoutines: Boolean = false,
 )
 
 /** How "Save to robot" went for routine [taskId]: [sending] while it goes, then [ok] or not, and [text] to show. */
@@ -314,18 +312,14 @@ data class RemoteState(
     /** The saved disinfection tasks (see [DriveController.saveTask]). */
     val tasks: List<DisinfectionTask> = emptyList(),
     val defaultTaskId: String? = null,
-    /** The task under way, if any (see [DriveController.startTask]): this phone's, or one the robot runs. */
+    /** The routine the robot is running, if any (see [DriveController.startTask]): it carries on without the phone. */
     val taskRun: TaskRun? = null,
-    /** [taskRun] is a routine the robot runs itself (Phase 2): it carries on without the phone. */
-    val taskOnRobot: Boolean = false,
     /** ...and another phone started it (or holds it now): this one follows, and can pause, end or STOP it. */
     val taskElsewhere: Boolean = false,
     /** ...started on the robot's own screen, not by a phone. */
     val taskFromRobot: Boolean = false,
     /** A map is being chosen on the robot's own screen: no trips, driving, map changes or UV until it's over. */
     val mapChanging: Boolean = false,
-    /** At the stop, waiting until the robot is still before its lamps are asked for (see settle). */
-    val preparing: Boolean = false,
     /** Its phone has gone quiet and the robot carries on without one (R24–R28). */
     val taskPhoneAway: Boolean = false,
     /** [uv] is a lamp run this phone didn't ask for: a routine's on the robot, or another phone's. */
@@ -385,7 +379,7 @@ data class RemoteState(
     val canResumeTask: Boolean get() = taskRun?.stage == TaskStage.Paused && canTravel
 
     /**
-     * A routine is under way (this phone's, or one the robot runs): the map, its points and the
+     * A routine is under way on the robot (whoever started it): the map, its points and the
      * d-pad are its, until it ends. Paused, the d-pad is free again, as it was before.
      */
     val routineHoldsDrive: Boolean get() = taskRun.let { it != null && it.stage != TaskStage.Paused }
@@ -442,6 +436,10 @@ data class RemoteState(
     /** Why no task can start now (the robot, not the task), or null. */
     val taskBlocker: String? get() = when {
         !connected -> "Connect to the robot first."
+        // Routines run on the robot alone: its Robot Controller must answer and take them.
+        agent?.reachable != true || agent.status == null -> uvProblem ?: DriveController.CANT_REACH_AGENT
+        agent.status.routinesUnlocked == null -> "Update the robot's app: routines run on the robot."
+        agent.status.routinesUnlocked == false -> "Routines are locked on this robot."
         taskRun != null -> "Another task is running."
         mapping -> "The robot is mapping. Save the map first."
         points !is Points.Loaded -> "Load the robot's points first."
@@ -655,18 +653,12 @@ class DriveController(
     // Lamp commands go out one at a time, in order: an OFF sent while an ON is still in flight
     // must not reach the robot first (live requests run on separate IO threads).
     private val lampLock = Mutex()
-    /** How the last UV run ended (see [endDisinfection]): a task moves on only from one that ran its time. */
-    private data class UvEnd(val completed: Boolean, val onMs: Long, val reason: String)
-    private var uvEnded: UvEnd? = null
 
-    // Disinfection tasks (see [startTask]): the saved ones, the one under way, the last one's report.
+    // Disinfection tasks (see [startTask]): the saved ones, and the last report from the robot.
     private var tasks: List<DisinfectionTask> = emptyList()
     private var defaultTaskId: String? = null
-    private var taskRun: TaskRun? = null
     private var taskReport: TaskReport? = null
     private var leftApp = false
-    private var taskJob: Job? = null
-    private var dockIdleAt: Long? = null
 
     // Maps (see [mapLoop]): the robot's mode and map in use, the image and pose while a map is on
     // screen, the saved maps, and one map command at a time.
@@ -745,9 +737,6 @@ class DriveController(
     private val agentLock = Mutex()
     // Lamp ONs and routine starts on their way to the Robot Controller (see sendStop, sendLampsOff).
     private var agentOrderedInFlight = 0
-    // Settling at a stop before its lamps (see settle).
-    private var settleBegan: Long? = null
-    private var settledFrom: Long? = null
     // When this phone's speed reading first said "moving" in a lamp run's countdown (see tickDisinfection).
     private var uvMovingSince: Long? = null
     // The lamp time the run in [uv] was asked for: what it has given so far is this less what's left.
@@ -796,15 +785,14 @@ class DriveController(
         pollJob = null
         chargerJob?.cancel()
         dropUndockPlan()
-        // Polling stops, so a task can't be followed: it ends here (a trip under way finishes by itself).
-        endTask("app left")
+        // Polling stops, so a lamp run can't be followed: it ends here. A routine is the robot's and
+        // carries on (a trip under way finishes by itself).
         endDisinfection("app left")
         publish()
     }
 
     /** Ends the run now, lamps off, for when the app is closed for good. Polling goes on until OFF is accepted. */
     fun endRun(reason: String) {
-        endTask(reason)
         endDisinfection(reason)
         publish()
     }
@@ -867,7 +855,6 @@ class DriveController(
     /** OFF goes to the selected robot, so never switch away from one whose lamps may be on, or that runs a task. */
     private fun uvBlocksSwitch(): Boolean {
         val problem = when {
-            taskRun != null -> "End the task before changing robot."
             uv != null || lampsOffOwed -> "Switch the UV lamps off before changing robot."
             else -> return false
         }
@@ -1167,7 +1154,6 @@ class DriveController(
         guardStop(speedValid)
         noticeOwnMotion(speedValid)
         tickDisinfection(speedValid)
-        tickTask()
         tickRunningSpeed()
         publish()
     }
@@ -1982,7 +1968,6 @@ class DriveController(
         dropUndockPlan()
         stopGuard = StopGuard(pressedAt = t, until = t + STOP_GUARD_MS, lastSent = t, resends = 0)
         runaway = false
-        if (endRun) endTask(reason)
         endDisinfection(if (endRun) "STOP pressed" else reason)
         if (lampsOffOwed) sendLampsOff()
         publish()
@@ -2559,7 +2544,6 @@ class DriveController(
                 run.domes = run.domes or s.mask
                 if (uv !is Uv.PersonSeen) {
                     log("UV paused$where: movement detected" + RobotAgent.domes(run.domes).let { if (it.isEmpty()) "" else " ($it)" })
-                    taskRun?.takeIf { it.stage == TaskStage.Disinfecting }?.let { taskRun = it.copy(personPauses = it.personPauses + 1) }
                 }
                 // Held as a countdown ran out, or after the lamps were on: the robot's sign says which.
                 val warned = when (val was = uv) {
@@ -2581,7 +2565,6 @@ class DriveController(
         val problem = agentProblem() ?: if (t == null) CANT_REACH_AGENT else null
         if (t == null || problem != null) {
             log("UV not started: $problem")
-            uvEnded = UvEnd(completed = false, onMs = 0, reason = problem ?: CANT_REACH_AGENT)
             return
         }
         val run = AgentRun(UUID.randomUUID().toString(), forMs, countdownMs)
@@ -2621,14 +2604,7 @@ class DriveController(
         }
     }
 
-    // ------------------------------------------------------------------ routines run on the robot (Phase 2)
-
-    /**
-     * Routines run on the robot itself when its Robot Controller answers and has them unlocked (its
-     * lock file): it drives, lights and keeps the report, and carries on if the phone goes away
-     * (R24–R28). Else this phone runs them, as before Phase 2.
-     */
-    private fun routinesOnRobot(): Boolean = agentReachable && agentStatus?.routinesUnlocked == true
+    // ------------------------------------------------------------------ routines (they run on the robot)
 
     /** Asks the robot to run [task], with the map's points (it can't read the map) and its pile. */
     private fun askRobotTask(task: DisinfectionTask) {
@@ -2877,7 +2853,6 @@ class DriveController(
         if (!snapshot().canDisinfect) return
         val m = minutes.coerceIn(1, MAX_UV_MINUTES)
         log("UV lamps switched on from the app, off after $m min")
-        uvEnded = null
         askAgent(atPoint?.name, m * 60_000L, AGENT_MIN_COUNTDOWN_MS)
         publish()
     }
@@ -3074,7 +3049,6 @@ class DriveController(
         // A run of the Robot Controller has run its time only when it says so.
         val done = completed ?: false
         val onMs = if (done) uvForMs else (uvForMs - left).coerceIn(0, uvForMs)
-        uvEnded = UvEnd(completed = done, onMs = onMs, reason = reason)
         val where = run.point?.let { " at $it" } ?: ""
         // The Robot Controller's countdown must be told too: OFF goes out either way.
         if (run is Uv.Countdown && onMs == 0L) log("Disinfection$where cancelled before the lamps came on ($reason)")
@@ -3229,7 +3203,7 @@ class DriveController(
 
     /** Not the task under way. */
     fun deleteTask(id: String) {
-        if (taskRun?.task?.id == id) return
+        if (snapshot().taskRun?.task?.id == id) return
         val t = tasks.firstOrNull { it.id == id } ?: return
         tasks = tasks - t
         if (defaultTaskId == id) defaultTaskId = null
@@ -3239,19 +3213,10 @@ class DriveController(
     }
 
     /**
-     * Runs a saved task, as the robot's own app does, one stop at a time, moved along by every
-     * poll (see [tickTask]):
-     *  1. to the stop's point with /cmd/nav_name, undocking first if the robot is on its pile;
-     *     no trip if it is standing there already. Not reached: with the lamps off, it tries again
-     *     for [TASK_RETRY_MS], then leaves the stop out, and the report names it (see [stopFailed]).
-     *  2. the same UV run as START DISINFECTION: the task's countdown, then the lamps on for the
-     *     stop's minutes, then off.
-     *  3. on to the next stop only once the robot has accepted OFF: the lamps are never on while
-     *     it drives.
-     * Every stop, every round, then [WhenDone]. Whatever ends a UV run early (STOP, the e-stop,
-     * the robot moving, lost connection, LAMPS OFF, closing the app) ends the task; so does the
-     * e-stop at any time. Battery under the low level between stops ends it and sends the robot
-     * to its charger. [pauseTask] stops it all until [resumeTask].
+     * Asks the robot to run a saved routine (`POST /v1/task/start`, with the map's points and its
+     * pile). The robot's Robot Controller runs it, stop by stop, and carries on if this phone goes
+     * away; the phone follows it in the state ([followRobotTask]) and gets the report at the end.
+     * Refused here first, in words, when [RemoteState.taskProblem] says so.
      */
     fun startTask(id: String) {
         val task = tasks.firstOrNull { it.id == id } ?: return
@@ -3289,59 +3254,20 @@ class DriveController(
         beginTask(DisinfectionTask.routeTest((s.points as Points.Loaded).list))
     }
 
+    /** Every routine runs on the robot: [RemoteState.taskBlocker] has already said it can take one. */
     private fun beginTask(task: DisinfectionTask) {
-        if (routinesOnRobot()) return askRobotTask(task)
-        taskReport = null
-        runningSpeedOwed = true
-        taskRun = TaskRun(task, round = 1, index = 0, stage = TaskStage.Checking, results = emptyList())
-        log(
-            "Task \"${task.name}\" started: ${task.stops.size} point(s)" +
-                (if (task.rounds > 1) " × ${task.rounds} rounds" else "") + if (task.lampsOff) ", lamps off" else ", ${task.uvMinutes} min of UV"
-        )
-        beginStop()
-        publish()
+        runningSpeedOwed = true // the robot plans the routine's trips at it
+        askRobotTask(task)
     }
 
-    /**
-     * Holds the task where it is: the robot stops as for STOP, and the lamps go off with the stop's
-     * UV time kept. The d-pad works meanwhile. On [resumeTask] the robot goes back to the stop if it
-     * has to, and the full countdown runs again, since someone may have walked in.
-     */
+    /** PAUSE: the robot holds its routine (lamps off, the stop's time kept); the d-pad works meanwhile. */
     fun pauseTask() {
-        val s = snapshot()
-        if (!s.canPauseTask) return
-        if (taskRun == null && s.taskOnRobot) return robotTaskCall(RobotAgent.TASK_PAUSE_PATH, "{}", "Pause")
-        val run = taskRun ?: return
-        val t = now()
-        var left = run.uvLeftMs
-        var done = run.uvDoneMs
-        if (run.stage == TaskStage.Disinfecting) {
-            val u = uv ?: return // its lamps have just gone off
-            if (u is Uv.On && t >= u.until) return // its time is up: about to move on anyway
-            val l = when (u) {
-                is Uv.Countdown -> u.forMs
-                is Uv.Starting -> u.forMs
-                is Uv.On -> u.until - t
-                is Uv.PersonSeen -> u.leftMs
-            }
-            left = l
-            done += (uvForMs - l).coerceAtLeast(0)
-        }
-        taskJob?.cancel()
-        taskRun = run.copy(stage = TaskStage.Paused, retryUntil = null, uvLeftMs = left, uvDoneMs = done)
-        forgetNavStatus() // the trip it cancels isn't a failure to report
-        halt("Task paused", endRun = false)
+        if (snapshot().canPauseTask) robotTaskCall(RobotAgent.TASK_PAUSE_PATH, "{}", "Pause")
     }
 
+    /** RESUME: the robot goes back to the stop if it has to, and runs the full countdown again. */
     fun resumeTask() {
-        val s = snapshot()
-        if (!s.canResumeTask) return
-        if (taskRun == null && s.taskOnRobot) return robotTaskCall(RobotAgent.TASK_RESUME_PATH, RobotAgent.controllerJson(phoneId), "Resume")
-        val run = taskRun ?: return
-        log("Task resumed")
-        taskRun = run.copy(stage = TaskStage.Checking)
-        beginStop()
-        publish()
+        if (snapshot().canResumeTask) robotTaskCall(RobotAgent.TASK_RESUME_PATH, RobotAgent.controllerJson(phoneId), "Resume")
     }
 
     private var tripPause: TripPause? = null
@@ -3418,7 +3344,7 @@ class DriveController(
     /** Ends the task the way STOP does: the robot brakes, any trip is cancelled, the lamps go off. */
     fun endTaskNow() {
         // A routine on the robot ends with STOP too: the Robot Controller is told (/v1/stop), whoever started it.
-        if (taskRun != null || snapshot().taskOnRobot) halt("Task ended from the app")
+        if (snapshot().taskRun != null) halt("Task ended from the app")
     }
 
     /** A routine that ended incomplete: a pop-up says so, with the points skipped or not reached, until it's dismissed. */
@@ -3429,263 +3355,6 @@ class DriveController(
     fun dismissTaskReport() {
         taskReport = null
         publish()
-    }
-
-    /** The current stop: low battery ends the task; else to the stop's point, unless the robot is on it. */
-    private fun beginStop() {
-        val run = taskRun ?: return
-        val b = battery
-        if (b != null && b < lowBattery) {
-            endTask("battery low ($b%)")
-            charge()
-            return
-        }
-        val point = (points as? Points.Loaded)?.list?.firstOrNull { it.name == run.stop.point }
-            ?: return giveUpOnStop("${run.stop.point} is no longer on the map")
-        if (atPoint?.name == point.name) return startStopUv()
-        // Standing on it already, though the app didn't see it arrive (say, the last task ended
-        // here)? A trip there wouldn't move, and would read as "couldn't get there".
-        val checking = run.copy(stage = TaskStage.Checking)
-        taskRun = checking
-        val a = api
-        taskJob?.cancel()
-        taskJob = scope.launch {
-            val here = readPose(a)
-            if (taskRun !== checking) return@launch // ended, or STOP, while asking
-            val to = point.pose
-            if (here != null && to != null && dist(here, to) <= ARRIVED_M && snapshot().still && !snapshot().busy) {
-                atPoint = point
-                // Standing on it: no trip, but the same settling as after one (see tickTask).
-                taskRun = checking.copy(stage = TaskStage.Travelling)
-            } else {
-                travel(point)
-                val sent = phase != StepPhase.Idle || chargerJob?.isActive == true
-                if (sent) taskRun = checking.copy(stage = TaskStage.Travelling)
-                else stopFailed("Couldn't set off for ${point.name}")
-            }
-            publish()
-        }
-    }
-
-    /** At the stop: the countdown starts, then [tickDisinfection] runs the lamps as for any run. */
-    private fun startStopUv() {
-        val run = taskRun ?: return
-        if (!snapshot().canTravel) return stopFailed("Couldn't start the lamps at ${run.stop.point}")
-        if (!run.task.lampsOff) agentProblem()?.let { return stopFailed("Couldn't start the lamps at ${run.stop.point}: $it") }
-        if (run.task.lampsOff) {
-            log("Route test: reached ${run.stop.point} (${run.number} of ${run.total})")
-            taskRun = run.copy(results = run.results + StopResult(run.round, run.stop.point, StopOutcome.DONE))
-            return nextStop()
-        }
-        val stop = run.stop
-        val forMs = run.uvLeftMs ?: (stop.minutes * 60_000L)
-        uvEnded = null
-        // retryUntil stays: a stop whose lamps won't start gets one retry window, not a new one per try.
-        taskRun = run.copy(stage = TaskStage.Disinfecting)
-        log("Task: at ${stop.point} (${run.number} of ${run.total}). UV lamps on in ${run.task.delaySeconds} s, for ${uvTimeText(forMs)}")
-        beginUv(stop.point, forMs, run.task.delaySeconds * 1000L)
-    }
-
-    /** Runs on every poll, after [tickDisinfection]: moves the task on when the stop's stage is over. */
-    private fun tickTask() {
-        val run = taskRun ?: return
-        if ((link as? Link.Connected)?.estop == EStop.PRESSED) return endTask("e-stop pressed")
-        when (run.stage) {
-            TaskStage.Checking, TaskStage.Paused -> Unit
-            TaskStage.Docking -> {
-                // A trip to the pile can pause between its parts, so it's over once idle a little while.
-                if (phase != StepPhase.Idle || chargerJob?.isActive == true) {
-                    dockIdleAt = null
-                    return
-                }
-                val since = dockIdleAt ?: now().also { dockIdleAt = it }
-                if (now() - since >= TEST_DOCK_SETTLE_MS) finishTask(run, if (onPile) null else TaskReport.NOT_DOCKED)
-            }
-            is TaskStage.Retrying -> {
-                // Lost Wi-Fi says nothing about the point: its time starts again once the robot answers.
-                if (link !is Link.Connected) {
-                    taskRun = run.copy(stage = run.stage.copy(nextTryAt = now() + TASK_RETRY_GAP_MS), retryUntil = now() + TASK_RETRY_MS)
-                    return
-                }
-                // Not while the d-pad is in use, or the robot is still slowing down.
-                if (now() < run.stage.nextTryAt || phase != StepPhase.Idle || !snapshot().still) return
-                if (now() >= (run.retryUntil ?: 0)) giveUpOnStop(run.stage.problem) else beginStop()
-            }
-            TaskStage.Travelling -> {
-                // Still on its way, still undocking, or about to set off after undocking.
-                if (phase != StepPhase.Idle || chargerJob?.isActive == true || goAfterUndock != null) return settleReset()
-                // A twitch after arriving clears atPoint; where the trip ended still counts.
-                if (atPoint?.name != run.stop.point && !nearStop(run)) {
-                    settleReset()
-                    return stopFailed("Couldn't get to ${run.stop.point}")
-                }
-                if (run.task.lampsOff) return startStopUv()
-                settle(run)
-            }
-            TaskStage.Disinfecting -> {
-                if (uv != null) return
-                val end = uvEnded
-                // The lamps never came on (refused, no answer, the robot not settled): like a trip
-                // that failed, tried again within the stop's retry time, then left out. Switched off
-                // from the app, or ended once lit: the routine ends.
-                if (end != null && !end.completed && end.onMs == 0L && end.reason != SWITCHED_OFF) {
-                    taskRun = run.copy(stage = TaskStage.Checking)
-                    return stopFailed("UV didn't start at ${run.stop.point}: ${end.reason}")
-                }
-                if (end?.completed != true) return endTask(end?.reason ?: "the lamps went off")
-                taskRun = run.copy(
-                    stage = TaskStage.LampsOff,
-                    results = run.results + StopResult(run.round, run.stop.point, StopOutcome.DONE, run.uvDoneMs + end.onMs, run.personPauses),
-                )
-            }
-            // OFF sent by endDisinfection, and resent until the robot accepts it.
-            TaskStage.LampsOff -> if (!lampsOffOwed) nextStop()
-        }
-    }
-
-    /**
-     * At the stop, before asking for the lamps: the robot keeps correcting its heading and position
-     * for a while after a trip ends (seen for up to ~20 s on 2026-11-10), and the Robot Controller
-     * refuses the lamps while it moves. So both this phone's speed reading and the Robot Controller
-     * must say still for [SETTLE_MS] in a row. Not settled within [SETTLE_MAX_MS]: tried again as a
-     * failed trip, inside the stop's retry time.
-     */
-    private fun settle(run: TaskRun) {
-        val t = now()
-        val began = settleBegan ?: t.also {
-            settleBegan = it
-            log("Task: at ${run.stop.point}. Preparing task")
-        }
-        val robotMoving = agentReachable && agentStatus?.let { it.moving || "MOVING" in it.faults } == true
-        if (!snapshot().still || robotMoving) {
-            settledFrom = null
-            if (t - began >= SETTLE_MAX_MS) {
-                settleReset()
-                stopFailed("The robot didn't settle at ${run.stop.point}")
-            }
-            return
-        }
-        val from = settledFrom ?: t.also { settledFrom = it }
-        if (t - from < SETTLE_MS) return
-        settleReset()
-        startStopUv()
-    }
-
-    private fun settleReset() {
-        settledFrom = null
-        settleBegan = null
-    }
-
-    /** Where the last trip left the robot is within [ARRIVED_M] of the stop's point. */
-    private fun nearStop(run: TaskRun): Boolean {
-        val to = (points as? Points.Loaded)?.list?.firstOrNull { it.name == run.stop.point }?.pose ?: return false
-        val at = navPose ?: return false
-        return dist(at, to) <= ARRIVED_M
-    }
-
-    /** A trip failed: try it again soon, until the stop's time is up. Lamps off throughout. */
-    private fun stopFailed(problem: String) {
-        val run = taskRun ?: return
-        val t = now()
-        val until = run.retryUntil ?: (t + TASK_RETRY_MS).also {
-            log("Task: $problem. Trying again for ${TASK_RETRY_MS / 1000} s")
-            logDetail(problem)
-        }
-        taskRun = run.copy(stage = TaskStage.Retrying(problem, t + TASK_RETRY_GAP_MS), retryUntil = until)
-    }
-
-    /** Leaves the stop out and goes on; the report says it wasn't reached. */
-    private fun giveUpOnStop(problem: String) {
-        val run = taskRun ?: return
-        log("Task: $problem. Going on without it")
-        taskRun = run.copy(results = run.results + unfinished(run))
-        nextStop()
-    }
-
-    /** What became of a stop left before its time ran: not reached, unless it had started there. */
-    private fun unfinished(run: TaskRun) =
-        if (run.uvLeftMs != null) StopResult(run.round, run.stop.point, StopOutcome.INTERRUPTED, run.uvDoneMs, run.personPauses)
-        else StopResult(run.round, run.stop.point, StopOutcome.NOT_REACHED)
-
-    private fun nextStop() {
-        val run = taskRun ?: return
-        var round = run.round
-        var index = run.index + 1
-        if (index >= run.task.stops.size) {
-            index = 0
-            round++
-        }
-        if (round > run.task.rounds) return finishTask(run)
-        taskRun = run.copy(round = round, index = index, stage = TaskStage.Checking, retryUntil = null, uvLeftMs = null, uvDoneMs = 0, personPauses = 0)
-        beginStop()
-    }
-
-    /** The points are done. A route test goes on to try the charger, on its pile already or not. */
-    private fun testDocking(run: TaskRun) {
-        val docking = run.copy(stage = TaskStage.Docking)
-        when {
-            (points as? Points.Loaded)?.pile == null -> finishTask(docking, TaskReport.NO_PILE)
-            onPile -> finishTask(docking)
-            else -> {
-                log("Route test: trying the charger")
-                taskRun = docking
-                dockIdleAt = null
-                charge()
-            }
-        }
-    }
-
-    private fun finishTask(run: TaskRun, reason: String? = null) {
-        if (run.task.lampsOff && run.stage != TaskStage.Docking) return testDocking(run)
-        taskRun = null
-        taskJob?.cancel()
-        val report = TaskReport(run.task, completed = true, reason = reason, results = run.results, at = System.currentTimeMillis())
-        taskReport = report
-        noteIncomplete(report)
-        log("Task \"${run.task.name}\" finished: ${report.done} of ${report.total} stop(s) " + (if (run.task.lampsOff) "reached" else "disinfected") + (reason?.let { ", $it" } ?: ""))
-        when (run.task.whenDone) {
-            WhenDone.CHARGER -> charge()
-            WhenDone.START -> backToFirstPoint(run)
-            WhenDone.STAY -> Unit
-        }
-    }
-
-    /** To the task's first point, unless the robot is standing on it. */
-    private fun backToFirstPoint(run: TaskRun) {
-        val first = run.task.stops.first().point
-        val point = (points as? Points.Loaded)?.list?.firstOrNull { it.name == first }
-            ?: return log("Task: $first is no longer on the map, so the robot stays here")
-        val a = api
-        taskJob = scope.launch {
-            val here = readPose(a)
-            val to = point.pose
-            if (here != null && to != null && dist(here, to) <= ARRIVED_M) atPoint = point
-            else if (snapshot().canTravel) travel(point)
-            else log("Task: couldn't set off back to $first: the robot isn't still")
-            publish()
-        }
-    }
-
-    /**
-     * Ends the task under way, if any, and switches the lamps off if they may be on. The stop it
-     * was at counts as interrupted (lamps on, or counting down) or not reached.
-     */
-    private fun endTask(reason: String) {
-        val run = taskRun ?: return
-        taskRun = null
-        taskJob?.cancel()
-        endDisinfection(reason)
-        val here = when (run.stage) {
-            TaskStage.Checking -> run.uvDoneMs.takeIf { it > 0 }?.let { unfinished(run) } // else never set off for it (low battery, or STOP before it moved)
-            TaskStage.LampsOff, TaskStage.Docking -> null // already counted
-            TaskStage.Disinfecting -> StopResult(run.round, run.stop.point, StopOutcome.INTERRUPTED, run.uvDoneMs + (uvEnded?.onMs ?: 0), run.personPauses)
-            TaskStage.Travelling, TaskStage.Paused, is TaskStage.Retrying -> unfinished(run)
-        }
-        logDetail("task ended at ${run.stage::class.simpleName}: $reason")
-        val report = TaskReport(run.task, completed = false, reason = reason, results = run.results + listOfNotNull(here), at = System.currentTimeMillis())
-        taskReport = report
-        noteIncomplete(report)
-        log("Task \"${run.task.name}\" ended: $reason. ${report.done} of ${report.total} stop(s) disinfected")
     }
 
     // ------------------------------------------------------------------ maps
@@ -4088,14 +3757,6 @@ class DriveController(
         publish()
     }
 
-    fun demoToggleRoutinesOnRobot() {
-        val a = demoRobot.agent ?: return
-        if (taskRun != null || agentStatus?.task != null) { log("End the task before changing where routines run."); publish(); return }
-        a.routinesUnlocked = !a.routinesUnlocked
-        log(if (a.routinesUnlocked) "Simulated: routines run on the robot" else "Simulated: routines run on the phone")
-        publish()
-    }
-
     fun demoToggleChargeWarning() {
         val a = demoRobot.agent ?: return
         a.chargeWarning = !a.chargeWarning
@@ -4118,7 +3779,7 @@ class DriveController(
     fun demoReset() {
         if (phase != StepPhase.Idle) {
             log("Wait for the current step to finish before resetting the DEMO robot.")
-        } else if (taskRun != null) {
+        } else if (agentStatus?.task != null) {
             log("End the task before resetting the DEMO robot.")
         } else if (uv != null || lampsOffOwed) {
             log("Switch the UV lamps off before resetting the DEMO robot.")
@@ -4198,7 +3859,7 @@ class DriveController(
         demoStatus = if (demo) DemoStatus(
             demoRobot.isEstopPressed, demoRobot.isOffline, demoRobot.isBlockNextPending,
             demoRobot.isNavigating, demoRobot.isBusy, demoRobot.isUvOn, demoRobot.isAgentDown,
-            demoRobot.agent?.weakWifi == true, demoRobot.agent?.chargeWarning == true, demoRobot.agent?.routinesUnlocked == true,
+            demoRobot.agent?.weakWifi == true, demoRobot.agent?.chargeWarning == true,
         ) else null,
         log = cachedLog ?: activityLog.newest(ActivityLog.SHOWN).also { cachedLog = it },
         mode = mode,
@@ -4218,13 +3879,11 @@ class DriveController(
         tripPause = tripPause.takeIf { agentReachable },
         tasks = tasks,
         defaultTaskId = defaultTaskId,
-        taskRun = taskRun ?: robotRun,
-        taskOnRobot = taskRun == null && robotRun != null,
-        taskElsewhere = taskRun == null && robotRun != null && robotTaskAsk == null && agentStatus?.task?.controller != phoneId,
-        taskFromRobot = taskRun == null && robotRun != null && agentStatus?.task?.controller == RobotAgent.ROBOT_SCREEN,
+        taskRun = robotRun,
+        taskElsewhere = robotRun != null && robotTaskAsk == null && agentStatus?.task?.controller != phoneId,
+        taskFromRobot = robotRun != null && agentStatus?.task?.controller == RobotAgent.ROBOT_SCREEN,
         mapChanging = agentReachable && robotMapChanging,
-        preparing = taskRun?.stage == TaskStage.Travelling && settleBegan != null,
-        taskPhoneAway = taskRun == null && agentStatus?.task?.phoneAway == true,
+        taskPhoneAway = agentStatus?.task?.phoneAway == true,
         taskReport = taskReport,
         routineIncomplete = incompleteReport,
         agent = agentView(),
@@ -4285,8 +3944,6 @@ class DriveController(
         // ---- "Is the robot still moving?" ----
         const val MOVING_VX = 0.02      // m/s
         const val MOVING_VTH = 0.03     // rad/s
-        const val SETTLE_MS = 3_000L          // still this long at a stop before its lamps are asked for
-        const val SETTLE_MAX_MS = 20_000L     // GUESS: not settled by then, the stop is tried again
         const val COUNTDOWN_MOTION_MS = 3_000L // steady motion this long ends a run whose lamps are still off
         const val SWITCHED_OFF = "switched off from the app"
         const val STILL_POLLS_TO_FINISH = 3 // ~0.9 s of stillness = step finished
@@ -4401,9 +4058,6 @@ class DriveController(
         const val MIN_LOW_BATTERY = 25      // settable from here up; lower and the robot's own app acts first
         const val MAX_LOW_BATTERY = 70
         const val TASK_START_MARGIN = 5     // % over that to start a task
-        // A stop not reached is tried again every GAP for this long after the first failure, then left out.
-        const val TASK_RETRY_MS = 30_000L
-        const val TASK_RETRY_GAP_MS = 5_000L
         // /cmd/max_speed takes 0.3-1.0 m/s and the robot's own app offers up to 0.8; here nothing
         // goes over 0.5 (the user's limit, 2026-10-30). The robot's own setting was 0.6, so the
         // default can't be "leave it as it is": it's the limit.
@@ -4542,7 +4196,6 @@ class DriveController(
          */
         private const val DOCK_ADVICE = "Couldn't dock. Drive the robot in front of its charger, then press GO TO CHARGER."
         private const val CONFIRM_ADVICE = "The robot didn't set off. If its screen is asking, press Confirm, then press GO TO CHARGER again."
-        const val TEST_DOCK_SETTLE_MS = 3_000L
 
         /** A refused trip: what staff can do about it, not what the code means (that's [refusal], for the log). */
         private fun refusalAdvice(reason: Int, goal: String) = when (abs(reason)) {

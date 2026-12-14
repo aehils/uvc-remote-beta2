@@ -229,22 +229,28 @@ map (except the pile), in the map's order, each with the same UV time and start 
 to the charger. **Routines** are your own routes, saved on the phone by point name: the points in
 order, each with its UV time (1–30 min), the start delay, the rounds (1–10), and **Go to charger**,
 **Back to first point** or **Stay** at the end. The bin on a routine's row deletes it. They live on the **Routines** page, off the Tasks tab: **+ New
-routine**, or tapping one, opens the editor; **START** on its row runs it and goes back to Tasks. Either asks you to confirm the rooms are clear, then for each point:
+routine**, or tapping one, opens the editor; **START** on its row runs it and goes back to Tasks.
+Either asks you to confirm the rooms are clear, then hands the route to the robot: **routines run on
+the robot**, on its Robot Controller (`POST /v1/task/start`, with the map's points and the pile),
+never on the phone. The phone follows it, can pause, resume or end it, and gets the report; the
+routine carries on if the phone goes away, leaves the app or is closed. With no Robot Controller
+answering, or one with routines locked, nothing starts and the phone says why. For each point:
 
-1. the robot goes to the point with `/cmd/nav_name`, undocking first if it is on its pile. If it
-   is already standing on the point, there is no trip.
+1. the robot goes to the point, undocking first if it is on its pile. If it is already standing
+   on the point, there is no trip.
 2. the start delay, the lamps on for the set time, then OFF.
 3. the next trip only starts once the robot has **accepted OFF**. The lamps are never on while
    it drives.
 
 If the robot can't reach a point (blocked, refused, or stopped short), the lamps stay off and it
-**tries again** every 5 s for 30 s (`TASK_RETRY_MS`), then **goes on without that point**, so a
+**tries again** every 5 s for 30 s, then **goes on without that point**, so a
 blocked door doesn't hold up the rest of the rooms. The task still finishes, and its report names
 the points that weren't reached. The 30 s doesn't run while the robot isn't answering: lost Wi-Fi
 says nothing about the point. The d-pad works between tries, to free the robot.
 
 **Test route**, on the Disinfection Points page, proves a route before UV runs on it: every point
-in the map's order with the lamps off the whole way, then onto the charger. A point it can't reach
+in the map's order with the lamps off the whole way, then onto the charger. The robot runs it too,
+so it also needs the Robot Controller. A point it can't reach
 is tried and left out as in a task. Its report says **Route test passed** or what's wrong and what
 to do about it.
 
@@ -257,9 +263,8 @@ looks into it.
 UV time left at that point. The d-pad works meanwhile. **RESUME** goes back to the point if it has
 to, runs the **full countdown again** (someone may have walked in), then the rest of the time.
 
-The task ends early on: STOP, END TASK, the e-stop, switching the lamps off, the
-robot moving or the connection dropping while the lamps are on or counting down, or leaving the
-app. Under the **Low battery level** (Settings, 25% unless changed, up to 70%) between stops it
+The task ends early on: STOP, END TASK, the e-stop, switching the lamps off, or the robot moving
+while the lamps are on or counting down. Losing the phone, or leaving the app, does not end it. Under the **Low battery level** (Settings, 25% unless changed, up to 70%) between stops it
 ends and the robot goes to its charger; a task needs 5% more than that to start. The level can't
 go under 25% because the robot's own app sends it to charge at 20% on this robot, which would
 otherwise take the robot away mid-task. Whatever happens, a card then says how the task went, point by

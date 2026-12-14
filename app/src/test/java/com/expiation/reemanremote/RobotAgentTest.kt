@@ -16,6 +16,14 @@ class RobotAgentTest {
         """"robot":{"estop":false,"moving":false,"battery":62,"charging":false},"ros":{"serial":true,"hostname":"wbot11u-250101-003-007"},""" +
         """"controller":"phone-1","faults":[]}"""
 
+    /** Every fault the agent's `Fault` enum can report (December 2026) has words here, not a lower-cased name. */
+    @Test fun everyAgentFaultHasWords() {
+        val agentFaults = listOf("SERIAL_DOWN", "BOARD_SILENT", "NO_CORE_DATA", "NO_POSE", "ESTOP", "BUMPER", "CLIFF", "MOVING",
+            "LOST_POSITION", "SENSOR_FAULT", "SENSOR_NO_ANSWER", "SENSOR_OFF", "PERSON", "CHARGE_TRIP", "MAP_CHANGING", "SCREEN_DRIVE")
+        for (f in agentFaults) assertTrue("$f has no words", RobotAgent.faultText(f) != f.lowercase().replace('_', ' '))
+        assertEquals("The robot is going to charge", RobotAgent.faultText("CHARGE_TRIP"))
+    }
+
     @Test fun readsRobotRoutineDeletions() {
         val state = RobotAgent.parseState("""{"api":1,"lamp":{"state":"off"},"faults":[],"routines":{"deletedIds":["removed-id"]}}""")!!
         assertEquals(setOf("removed-id"), state.deletedRoutineIds)

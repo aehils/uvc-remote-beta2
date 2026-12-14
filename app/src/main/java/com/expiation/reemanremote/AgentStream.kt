@@ -50,9 +50,18 @@ class AgentStream private constructor(
 
     private val reader = Thread({ run() }, "agent-stream").apply { isDaemon = true }
 
+    /**
+     * Ends the stream at once ([isOpen] false); the goodbye (close 1000) and the socket's close happen on
+     * a thread of their own. [DriveController] calls this on the main thread, where Android refuses
+     * socket writes: written there, the goodbye was silently never sent.
+     */
     override fun close() {
         isOpen = false
-        socket?.let { s -> runCatching { synchronized(s) { s.getOutputStream().write(Ws.encode(Ws.CLOSE, byteArrayOf(0x03, 0xE8.toByte()))) } }; runCatching { s.close() } }
+        val s = socket ?: return
+        Thread({
+            runCatching { synchronized(s) { s.getOutputStream().write(Ws.encode(Ws.CLOSE, byteArrayOf(0x03, 0xE8.toByte()))) } }
+            runCatching { s.close() }
+        }, "agent-stream-close").apply { isDaemon = true }.start()
     }
 
     private fun run() {

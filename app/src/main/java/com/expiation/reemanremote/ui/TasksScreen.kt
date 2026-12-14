@@ -169,7 +169,6 @@ internal fun rightNow(state: RemoteState): Now {
                 TaskStage.Docking -> Now(Tone.BUSY, "Trying the charger", where)
                 TaskStage.Travelling -> Now(Tone.BUSY, when {
                     state.undocking -> "Leaving the charger"
-                    state.preparing -> "Preparing task"
                     else -> "On the way to ${run.stop.point}"
                 }, where)
                 TaskStage.LampsOff, TaskStage.Disinfecting -> Now(Tone.BUSY, "Switching the lamps off", where)

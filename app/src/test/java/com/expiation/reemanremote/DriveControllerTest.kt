@@ -1418,34 +1418,7 @@ class DriveControllerTest {
     }
 
     @Test
-    fun aTaskGoesToEachPointRunsTheLampsThereThenGoesToCharge() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), TaskStop("Bed 2", 2), whenDone = WhenDone.CHARGER)
-        c.startTask("t")
-        assertTrue(log(c), logged(c, "Task \"Ward A\" started: 2 point(s), 3 min of UV"))
-
-        runTask(c) { it.uv is Uv.Countdown }
-        assertEquals("Bed 1", c.state.value.atPoint?.name)
-        assertEquals(1.6, robotPose(c, "x"), 0.05)
-        assertFalse("not before the countdown", uvOn(c))
-        runTask(c) { it.uv is Uv.On }
-        assertTrue(uvOn(c))
-
-        runTask(c, maxMs = 400_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertTrue(r.completed)
-        assertEquals(listOf("Bed 1" to StopOutcome.DONE, "Bed 2" to StopOutcome.DONE), r.results.map { it.point to it.outcome })
-        assertEquals(60_000.0, r.results[0].uvMs.toDouble(), 1_000.0)
-        assertEquals(120_000.0, r.results[1].uvMs.toDouble(), 1_000.0)
-        assertEquals(-1.4, robotPose(c, "x"), 0.05) // Bed 2
-        assertTrue(log(c), logged(c, "Task \"Ward A\" finished: 2 of 2 stop(s) disinfected"))
-
-        // Then back to the charger, lamps off all the way.
-        runTask(c) { it.docked && it.phase == StepPhase.Idle }
-        assertFalse(uvOn(c))
-    }
-
-    @Test
-    fun startDisinfectionGoesRoundEveryPointOnTheMapWithTheSetTimes() = runTest {
+    fun startDisinfectionSendsEveryPointOnTheMapToTheRobotWithTheSetTimes() = runTest {
         val (c, points) = withPoints()
         c.setUvSettings(UvSettings(minutes = 2, delaySeconds = 30))
         c.startRoute()
@@ -1453,25 +1426,12 @@ class DriveControllerTest {
         assertEquals(points.map { TaskStop(it.name, 2) }, run.task.stops)
         assertEquals(30, run.task.delaySeconds)
         assertEquals(WhenDone.CHARGER, run.task.whenDone)
-        assertTrue(log(c), logged(c, "Task \"Disinfection\" started: ${points.size} point(s)"))
+        assertTrue(log(c), logged(c, "Task \"Disinfection\": asking the robot to run it"))
+        waitFor(c) { it.agent?.status?.task?.name == "Disinfection" }
+        assertEquals(points.size, c.state.value.agent!!.status!!.task!!.total)
 
         c.startRoute() // already running: refused
         assertTrue(log(c), logged(c, "Disinfection not started: Another task is running."))
-    }
-
-    @Test
-    fun startDisinfectionVisitsEveryPointThenDocksOnTheCharger() = runTest {
-        val (c, points) = withPoints()
-        c.setUvSettings(UvSettings(minutes = 1, delaySeconds = 15))
-        c.startRoute()
-        runTask(c, maxMs = 120_000L * points.size + 120_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertTrue(log(c), r.completed)
-        assertEquals(points.map { it.name to StopOutcome.DONE }, r.results.map { it.point to it.outcome })
-
-        // Then back to the charger, lamps off all the way.
-        runTask(c) { it.docked && it.phase == StepPhase.Idle }
-        assertFalse(uvOn(c))
     }
 
     @Test
@@ -1488,274 +1448,16 @@ class DriveControllerTest {
     }
 
     @Test
-    fun roundsRepeatTheStopsWithoutATripToWhereTheRobotAlreadyIs() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), rounds = 2)
-        c.startTask("t")
-        var trips = 0
-        var wasGoing = false
-        runTask(c, maxMs = 300_000) {
-            val going = it.running?.goal != null
-            if (going && !wasGoing) trips++
-            wasGoing = going
-            it.taskRun == null
-        }
-        assertEquals("round 2 starts where round 1 ended\n" + log(c), 1, trips)
-        val r = c.state.value.taskReport!!
-        assertTrue(r.completed)
-        assertEquals(listOf(1, 2), r.results.map { it.round })
-        assertTrue(r.results.all { it.outcome == StopOutcome.DONE })
-        assertEquals("Bed 1", c.state.value.atPoint?.name) // STAY: no trip to the charger
-    }
-
-    @Test
-    fun stopMidTaskEndsItWithTheLampsOff() = runTest {
-        val c = withTask(TaskStop("Bed 1", 5), TaskStop("Bed 2", 5))
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        advanceTimeBy(30_000)
-        c.stop()
-        val r = c.state.value.taskReport!!
-        assertEquals(null, c.state.value.taskRun)
-        assertFalse(r.completed)
-        assertEquals("STOP pressed", r.reason)
-        assertEquals(StopOutcome.INTERRUPTED, r.results.single().outcome)
-        assertEquals(30_000.0, r.results.single().uvMs.toDouble(), 1_000.0)
-        waitFor(c) { !it.lampsOffOwed }
-        assertFalse(uvOn(c))
-        advanceTimeBy(30_000)
-        assertFalse("never set off for Bed 2", c.state.value.demoStatus!!.navigating)
-    }
-
-    /** Keeps every trip to a point failing, like a blocked corridor, until [cond]. */
-    private fun TestScope.runTaskBlocked(c: DriveController, maxMs: Long = 180_000, cond: (RemoteState) -> Boolean) {
-        runTask(c, maxMs) {
-            if (it.taskRun?.stage !is TaskStage.Travelling || !it.busy) c.demoBlockNextStep()
-            cond(it)
-        }
-    }
-
-    @Test
-    fun aRoutineHoldsTheMapThePointsAndTheDpadUntilPaused() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), TaskStop("Bed 2", 1))
-        c.demoBlockNextStep()
-        c.startTask("t")
-        // Retrying: the robot still, lamps off, the next trip due any moment. Not a pause.
-        runTaskBlocked(c) { it.taskRun?.stage is TaskStage.Retrying && it.still && !it.busy }
-        val s = c.state.value
-        assertTrue("the old interlock alone would let it drive", s.canDrive)
-        assertFalse(s.canDriveByHand)
-        assertFalse(s.canHold(Move.FORWARD))
-        assertFalse(s.canChangeMap)
-        assertFalse(s.canStartMapping)
-        assertFalse(s.canAddPoint)
-        assertFalse(s.canMark)
-        // The controller refuses too, not only the buttons.
-        c.drive(Move.FORWARD)
-        assertEquals(StepPhase.Idle, c.state.value.phase)
-        c.startMapping(extend = false)
-        assertEquals(DriveController.ROUTINE_ON_MAP, c.state.value.mapMessage)
-        assertFalse(c.state.value.mapping)
-        val before = (c.state.value.points as Points.Loaded).list.size
-        c.addPointHere("Doorway")
-        assertEquals(DriveController.ROUTINE_ON_MAP, c.state.value.pointMessage)
-        advanceTimeBy(2_000)
-        assertEquals(before, (c.state.value.points as Points.Loaded).list.size)
-        // Paused: the d-pad is free again; the map stays the routine's until it ends.
-        c.pauseTask()
-        waitFor(c) { it.taskRun?.stage == TaskStage.Paused && it.still && !it.busy }
-        assertTrue(c.state.value.canDriveByHand)
-        assertFalse(c.state.value.canChangeMap)
-        assertFalse(c.state.value.canAddPoint)
-        c.endTaskNow()
-        waitFor(c) { it.taskRun == null && it.still && !it.busy && !it.lampsOffOwed }
-        assertTrue(c.state.value.canChangeMap)
-        assertTrue(c.state.value.canAddPoint)
-    }
-
-    @Test
-    fun aPointThatCantBeReachedIsTriedAgainThenLeftOutAndReported() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), TaskStop("Bed 2", 1))
-        c.demoBlockNextStep()
-        c.startTask("t")
-        runTaskBlocked(c) { it.taskRun?.stage is TaskStage.Retrying }
-        val s = c.state.value
-        val firstFailure = currentTime
-        assertEquals("Couldn't get to Bed 1", (s.taskRun!!.stage as TaskStage.Retrying).problem)
-        assertFalse(uvOn(c))
-        assertFalse("the manual buttons stay locked", s.canNavigate)
-
-        // Still failing past the retry time: it goes on to Bed 2 by itself.
-        runTaskBlocked(c) { it.taskRun?.stop?.point == "Bed 2" }
-        assertTrue("tried for the retry time\n" + log(c), currentTime - firstFailure >= DriveController.TASK_RETRY_MS)
-        assertEquals(listOf("Bed 1" to StopOutcome.NOT_REACHED), c.state.value.taskRun!!.results.map { it.point to it.outcome })
-
-        runTask(c, maxMs = 300_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertTrue("the task completed, with a point missing\n" + log(c), r.completed)
-        assertFalse(r.good)
-        assertEquals(listOf("Bed 1"), r.notReached)
-        assertEquals(1, r.done)
-        assertTrue(r.detail, "not reached: Bed 1" in r.detail)
-    }
-
-    @Test
-    fun aPointReachedOnASecondTryRunsAsUsual() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1))
-        c.demoBlockNextStep()
-        c.startTask("t")
-        runTask(c) { it.taskRun?.stage is TaskStage.Retrying }
-        runTask(c, maxMs = 300_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertTrue(r.good)
-        assertEquals(listOf(StopOutcome.DONE), r.results.map { it.outcome })
-    }
-
-    @Test
-    fun losingTheRobotDoesntUseUpARetry() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), TaskStop("Bed 2", 1))
-        c.demoBlockNextStep()
-        c.startTask("t")
-        runTask(c) { it.taskRun?.stage is TaskStage.Retrying }
-        c.demoToggleWifi()
-        advanceTimeBy(120_000)
-        assertEquals("Bed 1", c.state.value.taskRun?.stop?.point)
-        assertTrue(c.state.value.taskRun!!.results.isEmpty())
-    }
-
-    @Test
-    fun pausingWithTheLampsOnKeepsTheTimeLeftAndResumeRunsTheRest() = runTest {
-        val c = withTask(TaskStop("Bed 1", 2), TaskStop("Bed 2", 1))
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        advanceTimeBy(30_000)
-        c.pauseTask()
-        val paused = c.state.value
-        assertEquals(TaskStage.Paused, paused.taskRun!!.stage)
-        assertEquals(null, paused.uv)
-        waitFor(c) { !it.lampsOffOwed && it.still && !it.busy }
-        assertFalse(uvOn(c))
-        assertEquals(90_000.0, c.state.value.taskRun!!.uvLeftMs!!.toDouble(), 1_000.0)
-        advanceTimeBy(60_000)
-        assertFalse("stays off while paused", uvOn(c))
-        assertEquals("Bed 1", c.state.value.taskRun!!.stop.point)
-
-        c.resumeTask()
-        // The whole countdown again, at the same point, for the time left.
-        assertTrue(c.state.value.uv is Uv.Starting)
-        runTask(c) { it.uv is Uv.Countdown }
-        val on = c.state.value.uv as Uv.Countdown
-        assertEquals("Bed 1", on.point)
-        assertEquals(90_000.0, on.forMs.toDouble(), 1_000.0)
-        runTask(c) { it.uv is Uv.On }
-        runTask(c, maxMs = 300_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertTrue(log(c), r.good)
-        assertEquals(120_000.0, r.results[0].uvMs.toDouble(), 2_000.0)
-    }
-
-    @Test
-    fun pausingOnTheWayStopsTheRobotAndResumeSetsOffAgain() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1))
-        c.startTask("t")
-        runTask(c) { it.taskRun?.stage == TaskStage.Travelling && it.vx > 0.1 }
-        c.pauseTask()
-        waitFor(c) { it.still && !it.busy }
-        assertEquals(TaskStage.Paused, c.state.value.taskRun!!.stage)
-        assertFalse(c.state.value.demoStatus!!.navigating)
-        assertEquals("cancelling the trip is no failure", null, c.state.value.robotAlert)
-        assertTrue("the d-pad works while paused", c.state.value.canDriveByHand)
-        assertFalse("GO stays locked", c.state.value.canNavigate)
-
-        c.resumeTask()
-        runTask(c, maxMs = 300_000) { it.taskRun == null }
-        assertTrue(log(c), c.state.value.taskReport!!.good)
-    }
-
-    @Test
-    fun endingAPausedTaskReportsTheTimeItHad() = runTest {
-        val c = withTask(TaskStop("Bed 1", 2))
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        advanceTimeBy(30_000)
-        c.pauseTask()
-        c.endTaskNow()
-        val r = c.state.value.taskReport!!.results.single()
-        assertEquals(StopOutcome.INTERRUPTED, r.outcome)
-        assertEquals(30_000.0, r.uvMs.toDouble(), 1_000.0)
-    }
-
-    @Test
-    fun aTaskCanFinishBackAtItsFirstPoint() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), TaskStop("Bed 2", 1), whenDone = WhenDone.START)
-        c.startTask("t")
-        runTask(c, maxMs = 400_000) { it.taskRun == null }
-        // Finished at Bed 2 (the trip back may already be under way: the Robot Controller's OFF is quick).
-        assertEquals(log(c), "Bed 2", c.state.value.taskReport!!.results.last().point)
-        runTask(c) { it.atPoint?.name == "Bed 1" && it.phase == StepPhase.Idle }
-        assertEquals(1.6, robotPose(c, "x"), 0.05)
-        assertFalse(uvOn(c))
-        assertFalse("not the charger", c.state.value.docked)
-    }
-
-    @Test
-    fun aRouteTestVisitsEveryPointWithTheLampsOffThenDocks() = runTest {
+    fun aRouteTestGoesToTheRobotWithTheLampsOff() = runTest {
         val (c, points) = withPoints()
         c.startRouteTest()
         assertEquals(true, c.state.value.taskRun?.task?.lampsOff)
-        val start = currentTime
-        while (c.state.value.taskRun != null) {
-            check(currentTime - start < 600_000) { "timed out\n" + log(c) }
-            advanceTimeBy(50)
-            assertFalse("no lamps in a route test\n" + log(c), uvOn(c))
-            assertEquals("no lamp run either", null, c.state.value.uv)
-        }
-        val r = c.state.value.taskReport!!
-        assertTrue(log(c), r.good)
-        assertEquals("Route test passed", r.title)
-        assertEquals(points.map { it.name to StopOutcome.DONE }, r.results.map { it.point to it.outcome })
-        assertEquals(null, r.nextStep)
-        assertTrue(c.state.value.docked)
-    }
-
-    @Test
-    fun aRouteTestSaysWhichPointItCouldntReachAndWhatToDo() = runTest {
-        val (c, points) = withPoints()
-        c.demoBlockNextStep()
-        c.startRouteTest()
-        val first = points.first().name
-        runTaskBlocked(c, maxMs = 300_000) { it.taskRun?.stop?.point != first }
-        runTask(c, maxMs = 600_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertFalse(r.good)
-        assertEquals("Route test found a problem", r.title)
-        assertEquals(listOf(first), r.notReached)
-        assertEquals("Clear the way to $first, then run it again.", r.nextStep)
-    }
-
-    @Test
-    fun aRouteTestWithNoChargingPileSaysSo() = runTest {
-        val (c, _) = withPoints()
-        c.deletePoint("charging_pile")
-        waitFor(c) { s -> s.points.let { it is Points.Loaded && it.pile == null } }
-        c.startRouteTest()
-        runTask(c, maxMs = 600_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertFalse(r.good)
-        assertEquals(TaskReport.NO_PILE, r.reason)
-        assertTrue(r.nextStep!!, "mark the charging pile" in r.nextStep!!)
-    }
-
-    @Test
-    fun aRouteTestCanBePausedAndStopped() = runTest {
-        val (c, _) = withPoints()
-        c.startRouteTest()
-        runTask(c) { it.taskRun?.stage == TaskStage.Travelling && it.vx > 0.1 }
-        c.pauseTask()
-        waitFor(c) { it.still && !it.busy }
-        c.resumeTask()
-        runTask(c) { it.taskRun?.stage == TaskStage.Travelling }
-        c.stop()
-        assertEquals("Route test ended", c.state.value.taskReport!!.title)
+        waitFor(c) { it.agent?.status?.task != null }
+        val task = c.state.value.agent!!.status!!.task!!
+        assertTrue(task.lampsOff)
+        assertEquals(points.size, task.total)
+        advanceTimeBy(30_000)
+        assertEquals("no lamp run", null, c.state.value.uv)
         assertFalse(uvOn(c))
     }
 
@@ -1812,14 +1514,6 @@ class DriveControllerTest {
 
         c.setLowBattery(10) // under the robot's own app's level: not offered
         assertEquals(DriveController.MIN_LOW_BATTERY, c.state.value.lowBattery)
-
-        // Between stops the level counts too, and with STAY still goes to charge.
-        c.setLowBattery(40)
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        c.setLowBattery(50)
-        runTask(c) { it.taskRun == null }
-        assertTrue(c.state.value.taskReport!!.reason!!.startsWith("battery low"))
     }
 
     @Test
@@ -1866,38 +1560,7 @@ class DriveControllerTest {
     }
 
     @Test
-    fun lowBatteryBetweenStopsEndsTheTaskAndGoesToCharge() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1), TaskStop("Bed 2", 1), whenDone = WhenDone.STAY)
-        repeat(5) { c.demoDrainBattery() } // 87% -> 37%
-        waitFor(c) { (it.battery ?: 100) < 40 }
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        repeat(2) { c.demoDrainBattery() } // under 25% before Bed 2
-        runTask(c) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertTrue(r.reason, r.reason!!.startsWith("battery low"))
-        assertEquals(listOf("Bed 1" to StopOutcome.DONE), r.results.map { it.point to it.outcome })
-        assertTrue("to charge even with STAY\n" + log(c), logged(c, "Go to charger: checking"))
-    }
-
-    @Test
-    fun eStopEndsTheTask() = runTest {
-        val c = withTask(TaskStop("Bed 1", 1))
-        c.startTask("t")
-        runTask(c) { it.taskRun?.stage == TaskStage.Travelling && it.vx > 0.1 }
-        c.demoToggleEstop()
-        waitFor(c) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertEquals("e-stop pressed", r.reason)
-        assertEquals(StopOutcome.NOT_REACHED, r.results.single().outcome)
-        c.demoToggleEstop()
-        advanceTimeBy(30_000)
-        assertFalse(uvOn(c))
-        assertEquals(null, c.state.value.uv)
-    }
-
-    @Test
-    fun aRunningTaskLocksTheManualButtonsAndTheRobotSwitch() = runTest {
+    fun aRunningTaskLocksTheManualButtons() = runTest {
         val (c, points) = withPoints()
         c.saveTask(DisinfectionTask("t", "Ward A", listOf(TaskStop("Bed 1", 1))))
         c.startTask("t")
@@ -1905,8 +1568,7 @@ class DriveControllerTest {
         assertFalse(c.state.value.canNavigate)
         c.goTo(points[1]) // ignored
         c.goToCharger()   // ignored
-        assertEquals(points[0], c.state.value.running?.goal)
-        assertFalse(c.setDemo(false))
+        assertEquals("the robot drives its routine, not the phone", null, c.state.value.running)
         c.deleteTask("t")
         assertEquals("the task under way stays", 1, c.state.value.tasks.size)
         c.startTask("t") // already running: refused
@@ -1918,27 +1580,14 @@ class DriveControllerTest {
     }
 
     @Test
-    fun aTaskStartedOnThePileUndocksFirst() = runTest {
-        val c = docked()
-        c.loadPoints()
-        waitFor(c) { it.points is Points.Loaded }
-        c.saveTask(DisinfectionTask("t", "Ward A", listOf(TaskStop("Bed 1", 1))))
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.Countdown }
-        assertEquals("Bed 1", c.state.value.atPoint?.name)
-        assertEquals(1.6, robotPose(c, "x"), 0.05)
-        assertFalse(c.state.value.docked)
-    }
-
-    @Test
-    fun leavingTheAppEndsTheTaskAndSwitchesTheLampsOff() = runTest {
+    fun leavingTheAppLeavesTheRoutineRunningOnTheRobot() = runTest {
         val c = withTask(TaskStop("Bed 1", 5))
         c.startTask("t")
         runTask(c) { it.uv is Uv.On }
         c.pause()
         advanceTimeBy(1_000)
-        assertFalse(uvOn(c))
-        assertEquals("app left", c.state.value.taskReport!!.reason)
+        assertTrue("the robot's routine, not the phone's", uvOn(c))
+        assertEquals(null, c.state.value.taskReport)
     }
 
     @Test
@@ -1968,41 +1617,16 @@ class DriveControllerTest {
     }
 
     @Test
-    fun theEStopStillEndsARunOutOfSight() = runTest {
-        val c = withTask(TaskStop("Bed 1", 5))
-        c.keepRunningInBackground = true
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        c.pause()
-        c.demoToggleEstop()
-        waitFor(c) { !it.runUnderWay }
-        assertFalse(uvOn(c))
-        assertFalse(c.state.value.taskReport!!.completed)
-    }
-
-    @Test
-    fun closingTheAppEndsARunAndGetsTheLampsOff() = runTest {
+    fun closingTheAppLeavesTheRoutineRunningOnTheRobot() = runTest {
         val c = withTask(TaskStop("Bed 1", 5))
         c.keepRunningInBackground = true
         c.startTask("t")
         runTask(c) { it.uv is Uv.On }
         c.pause()
         c.endRun("app closed")
-        waitFor(c) { !it.runUnderWay }
-        assertFalse(uvOn(c))
-        assertEquals("app closed", c.state.value.taskReport!!.reason)
-    }
-
-    @Test
-    fun switchingTheLampsOffEndsTheTask() = runTest {
-        val c = withTask(TaskStop("Bed 1", 5), TaskStop("Bed 2", 5))
-        c.startTask("t")
-        runTask(c) { it.uv is Uv.On }
-        c.stopDisinfection()
-        runTask(c) { it.taskRun == null }
-        assertEquals("switched off from the app", c.state.value.taskReport!!.reason)
-        advanceTimeBy(30_000)
-        assertFalse("never set off for Bed 2", c.state.value.demoStatus!!.navigating)
+        advanceTimeBy(5_000)
+        assertTrue(uvOn(c))
+        assertTrue(c.state.value.taskRun != null)
     }
 
     @Test
