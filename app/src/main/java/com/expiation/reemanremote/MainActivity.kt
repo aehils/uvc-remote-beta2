@@ -55,6 +55,8 @@ class MainActivity : ComponentActivity() {
             onGoToCharger = c::goToCharger,
             onUndock = c::undock,
             onRetryAgent = c::retryAgent,
+            onCancelTrip = c::cancelPausedTrip,
+            onResumeTrip = c::resumePausedTrip,
             onStopDisinfection = c::stopDisinfection,
             onSwitchLampsOn = c::switchLampsOn,
             onDismissAlert = c::dismissAlert,

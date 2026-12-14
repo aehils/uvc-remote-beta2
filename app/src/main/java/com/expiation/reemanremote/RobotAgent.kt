@@ -31,6 +31,10 @@ object RobotAgent {
     const val TASK_PAUSE_PATH = "/v1/task/pause"
     const val TASK_RESUME_PATH = "/v1/task/resume"
     const val TASK_END_PATH = "/v1/task/end"
+    /** A trip this phone didn't send: call it off (no token, like STOP), or answer TRIP STOPPED. */
+    const val TRIP_CANCEL_PATH = "/v1/trip/cancel"
+    /** Drive on to where the e-stop stopped a trip, as the robot screen's Resume. */
+    const val TRIP_RESUME_PATH = "/v1/trip/resume"
     const val ROUTINES_REPLACE_PATH = "/v1/routines/replace"
     /** One routine kept on the robot itself, there after this phone has gone; the same id again updates it. */
     const val ROUTINES_SAVE_PATH = "/v1/routines/save"
@@ -136,7 +140,7 @@ object RobotAgent {
             deletedRoutineIds = routines?.optJSONArray("deletedIds")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf { id -> id.isNotBlank() } }.toSet() } ?: emptySet(),
             // 2026-11-10: a robot with two lists holds each phone's apart, and its "rev" is this phone's own.
             routinesPerPhone = routines?.has("phones") == true,
-            trip = trip?.let { AgentTrip(it.optStringOrNull("goal"), it.optBoolean("toCharger", false), it.optStringOrNull("stoppedByEstop")) },
+            trip = trip?.let { AgentTrip(it.optStringOrNull("goal"), it.optBoolean("toCharger", false), it.optStringOrNull("stoppedByEstop"), it.optStringOrNull("stoppedByPhone")) },
         )
     }.getOrNull()
 
@@ -338,7 +342,7 @@ data class AgentStatus(
  * now; [toCharger]: on its way to the charger or docking; [stoppedByEstop]: the point a trip was
  * going to when the e-stop ended it, until it's resumed or cancelled on the robot's screen.
  */
-data class AgentTrip(val goal: String?, val toCharger: Boolean, val stoppedByEstop: String?)
+data class AgentTrip(val goal: String?, val toCharger: Boolean, val stoppedByEstop: String?, val stoppedByPhone: String? = null)
 
 /**
  * `task` in /v1/state: a routine run by the robot itself. [stage] is the agent's word (`checking`,

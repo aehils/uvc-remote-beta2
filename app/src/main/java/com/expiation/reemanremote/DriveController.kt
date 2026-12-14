@@ -230,6 +230,13 @@ data class DemoStatus(
 /** How "Save to robot" went for routine [taskId]: [sending] while it goes, then [ok] or not, and [text] to show. */
 data class RobotSave(val taskId: String, val sending: Boolean, val ok: Boolean, val text: String)
 
+/**
+ * The e-stop stopped the robot's trip to [goal] and has been released: the Trip paused pop-up asks
+ * whether to go on, and this phone resumes it by itself at [endsAt] (its own clock) if nobody
+ * answers. [endsAtWall]: the same moment by the wall clock, for the pop-up's bar.
+ */
+data class TripPause(val goal: String, val startedAt: Long, val endsAt: Long, val endsAtWall: Long)
+
 /** Everything the screen shows. Immutable; a new one is published on every change. */
 data class RemoteState(
     val demo: Boolean,
@@ -302,6 +309,8 @@ data class RemoteState(
      * found no pile (see [DriveController.dismissAlert]). Shown on every page until dismissed.
      */
     val robotAlert: String? = null,
+    /** The Trip paused pop-up, while it's up. */
+    val tripPause: TripPause? = null,
     /** The saved disinfection tasks (see [DriveController.saveTask]). */
     val tasks: List<DisinfectionTask> = emptyList(),
     val defaultTaskId: String? = null,
@@ -1942,7 +1951,12 @@ class DriveController(
      * started it (see [sendStop]). Then watches the robot for [STOP_GUARD_MS] and sends STOP
      * again if it moves (see [guardStop]).
      */
-    fun stop() = halt("STOP pressed")
+    fun stop() {
+        // STOP answers the Trip paused pop-up: never go on by itself after it. (The robot also
+        // counts the trip as stopped by a phone now, so other phones close theirs.)
+        tripPause?.let { tripPauseDone = it.goal; clearTripPause() }
+        halt("STOP pressed")
+    }
 
     /** [stop], logged as [reason]. [endRun] false leaves the task to whoever called (see [pauseTask]). */
     private fun halt(reason: String, endRun: Boolean = true) {
@@ -2489,6 +2503,7 @@ class DriveController(
                 log(if (changing) "The robot is changing its map" else "The robot's map change is over")
             }
             onAgentStatus(status, stateAt)
+            followTripPause(status)
         } else if (!agentReachable || n - agentOkAt >= AGENT_LOST_MS) {
             if (agentReachable) {
                 agentReachable = false
@@ -3329,6 +3344,77 @@ class DriveController(
         publish()
     }
 
+    private var tripPause: TripPause? = null
+    private var tripPauseJob: Job? = null
+    /** The stopped trip this phone has answered (resumed, cancelled, STOP): not asked again until the robot stops another. */
+    private var tripPauseDone: String? = null
+
+    /**
+     * Each state read: a trip the e-stop stopped, once the e-stop is up again, gets the Trip paused
+     * pop-up, and is resumed by this phone after [TRIP_AUTO_RESUME_MS] if nobody answers. Never
+     * for a trip a STOP stopped, during a routine or a UV run, or while the e-stop is down (the
+     * wait starts again from the full time when it's released).
+     */
+    private fun followTripPause(s: AgentStatus) {
+        val goal = s.trip?.stoppedByEstop
+        if (goal == null) { tripPauseDone = null; clearTripPause(); return }
+        val ask = s.estop == false && s.task == null && s.lamp == AgentLamp.OFF && agentRun == null && goal != tripPauseDone
+        if (!ask) { if (tripPause != null) { clearTripPause(); publish() }; return }
+        if (tripPause?.goal == goal) return
+        clearTripPause()
+        val t = now()
+        val p = TripPause(goal, t, t + TRIP_AUTO_RESUME_MS, System.currentTimeMillis() + TRIP_AUTO_RESUME_MS)
+        tripPause = p
+        log("The e-stop paused the robot's trip to $goal: it goes on in ${TRIP_AUTO_RESUME_MS / 1000} s unless someone answers")
+        tripPauseJob = scope.launch {
+            delay(TRIP_AUTO_RESUME_MS)
+            if (tripPause === p && agentReachable) {
+                log("No answer: the trip to $goal goes on")
+                answerTripPause(resume = true)
+            }
+        }
+        publish()
+    }
+
+    private fun clearTripPause() {
+        tripPauseJob?.cancel()
+        tripPauseJob = null
+        tripPause = null
+    }
+
+    /** The Trip paused pop-up's Resume now: the robot drives on, with the checks its own screen's Resume has. */
+    fun resumePausedTrip() = answerTripPause(resume = true)
+
+    /** The Trip paused pop-up's Cancel trip: the robot cancels it and its TRIP STOPPED screen goes. */
+    fun cancelPausedTrip() = answerTripPause(resume = false)
+
+    private fun answerTripPause(resume: Boolean) {
+        val p = tripPause ?: return
+        tripPauseDone = p.goal
+        clearTripPause()
+        if (resume) robotTripCall(RobotAgent.TRIP_RESUME_PATH, "Resume trip") else robotTripCall(RobotAgent.TRIP_CANCEL_PATH, "Cancel trip")
+        publish()
+    }
+
+    private fun robotTripCall(path: String, what: String) {
+        val t = agentTarget ?: return raise("$what: the Robot Controller isn't connected", "$path: no agent")
+        scope.launch {
+            val r = agentLock.withLock { t.api.post(path, "{}") }
+            val reasons = RobotAgent.parseReasons(r.body)
+            when {
+                r.ok -> log("$what: the robot took it")
+                // The robot's app is older than this phone's: the robot's own screen still has the buttons.
+                r.httpCode == 404 -> raise("$what: update the robot's app first, or use the robot's screen", "$path 404")
+                // Another phone (or the robot's screen) answered first: nothing left to do.
+                r.httpCode == 409 && reasons.any { it.startsWith("There is no stopped trip") || it.startsWith("The robot has no trip") } ->
+                    log("$what: already answered elsewhere")
+                r.httpCode in 400..499 -> raise("$what refused by the robot: " + reasons.joinToString("; "), "$path ${r.httpCode} ${r.body}")
+                else -> raise("$what: the Robot Controller didn't answer", "$path ${r.error}")
+            }
+            publish()
+        }
+    }
+
     /** Ends the task the way STOP does: the robot brakes, any trip is cancelled, the lamps go off. */
     fun endTaskNow() {
         // A routine on the robot ends with STOP too: the Robot Controller is told (/v1/stop), whoever started it.
@@ -4129,6 +4215,7 @@ class DriveController(
         pendingWalls = pendingWalls,
         docked = onPile,
         robotAlert = robotAlert,
+        tripPause = tripPause.takeIf { agentReachable },
         tasks = tasks,
         defaultTaskId = defaultTaskId,
         taskRun = taskRun ?: robotRun,
@@ -4285,6 +4372,8 @@ class DriveController(
         // ---- The Robot Controller (see RobotAgent).
         const val AGENT_POLL_MS = 200L              // its state, about 5 times a second
         const val AGENT_STREAM_FRESH_MS = 1_000L    // a pushed state older than this: ask with GET /v1/state instead
+        /** How long the Trip paused pop-up waits before the trip goes on by itself. */
+        const val TRIP_AUTO_RESUME_MS = 15_000L
         const val AGENT_STREAM_RETRY_MS = 3_000L    // a stream that ended is opened again after this
         const val AGENT_LEASE_MS = 2_000L           // renewed this often; it gives up on the phone after 5 s
         const val AGENT_LOST_MS = 3_000L            // no answer this long: the run ends here too

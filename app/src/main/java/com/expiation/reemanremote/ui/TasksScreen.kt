@@ -187,8 +187,11 @@ internal fun rightNow(state: RemoteState): Now {
         // A trip this phone didn't send (the robot's screen, Resume, another phone): where it's going, as the robot says.
         said?.trip?.toCharger == true -> Now(Tone.BUSY, "Going to the charger", NOT_THIS_PHONE)
         said?.trip?.goal != null -> Now(Tone.BUSY, "On the way to ${said.trip.goal}", NOT_THIS_PHONE)
-        said?.trip?.stoppedByEstop != null -> Now(Tone.BUSY, "Trip stopped by the e-stop",
-            "Was going to ${said.trip.stoppedByEstop} · Resume or cancel it on the robot")
+        // The e-stop stopped it: the Trip paused pop-up asks, and resumes by itself if nobody answers.
+        said?.trip?.stoppedByEstop != null -> Now(Tone.BUSY, "Trip stopped by the e-stop", "Was going to ${said.trip.stoppedByEstop}")
+        // A phone's STOP stopped it: never resumed by itself. The robot's screen has Resume and Cancel.
+        said?.trip?.stoppedByPhone != null -> Now(Tone.BUSY, "Trip stopped",
+            "Was going to ${said.trip.stoppedByPhone} · Resume or cancel it on the robot")
         !state.still -> Now(Tone.BUSY, "Moving", NOT_THIS_PHONE)
         // Unknown controller state must not look ready while discovery retries.
         agent != null && agent.offline -> Now(Tone.OFFLINE, "Can't reach Robot Controller",
