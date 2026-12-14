@@ -86,6 +86,7 @@ import com.expiation.reemanremote.Repeat
 import com.expiation.reemanremote.RepeatUnit
 import com.expiation.reemanremote.RemoteState
 import com.expiation.reemanremote.RobotAgent
+import com.expiation.reemanremote.RobotSave
 import com.expiation.reemanremote.RoutineSchedule
 import com.expiation.reemanremote.StopOutcome
 import com.expiation.reemanremote.TaskReport
@@ -183,7 +184,12 @@ internal fun rightNow(state: RemoteState): Now {
         // R14: the Robot Controller sends it to charge by itself, after a warning.
         charge?.state == "going" -> Now(Tone.BUSY, "Going to charge", charge.reason?.takeIf { it != "Going to charge" })
         charge?.state == "warning" -> Now(Tone.BUSY, "About to go to charge", charge.reason)
-        !state.still -> Now(Tone.BUSY, "Moving", "Not from this phone")
+        // A trip this phone didn't send (the robot's screen, Resume, another phone): where it's going, as the robot says.
+        said?.trip?.toCharger == true -> Now(Tone.BUSY, "Going to the charger", NOT_THIS_PHONE)
+        said?.trip?.goal != null -> Now(Tone.BUSY, "On the way to ${said.trip.goal}", NOT_THIS_PHONE)
+        said?.trip?.stoppedByEstop != null -> Now(Tone.BUSY, "Trip stopped by the e-stop",
+            "Was going to ${said.trip.stoppedByEstop} · Resume or cancel it on the robot")
+        !state.still -> Now(Tone.BUSY, "Moving", NOT_THIS_PHONE)
         // Unknown controller state must not look ready while discovery retries.
         agent != null && agent.offline -> Now(Tone.OFFLINE, "Can't reach Robot Controller",
             "Check the robot screen and Wi-Fi, then tap Retry.", retry = true)
@@ -197,6 +203,8 @@ internal fun rightNow(state: RemoteState): Now {
         )
     }
 }
+
+private const val NOT_THIS_PHONE = "Not from this phone"
 
 /** Right Now with nothing going on: pairing first (nothing starts without it), then the last routine, the dock, the battery, ready. */
 private fun atRest(state: RemoteState, report: TaskReport?, battery: Int?): Now {
@@ -445,6 +453,7 @@ internal fun RoutinesPage(state: RemoteState, actions: RemoteActions, onEditTask
 internal fun SavedTasks(state: RemoteState, actions: RemoteActions, onEditTask: (String) -> Unit, onStarted: () -> Unit = {}) {
     var confirming by rememberSaveable { mutableStateOf<String?>(null) }
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    var savingToRobot by rememberSaveable { mutableStateOf<String?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(
@@ -474,6 +483,29 @@ internal fun SavedTasks(state: RemoteState, actions: RemoteActions, onEditTask: 
             onDelete = { deleting = task.id },
             isDefault = state.defaultTaskId == task.id,
             onSetDefault = { actions.onSetDefaultTask(task.id) },
+            onSaveToRobot = { savingToRobot = task.id }.takeIf { state.canSaveToRobot },
+            robotSave = state.robotSave?.takeIf { it.taskId == task.id },
+        )
+    }
+
+    state.tasks.firstOrNull { it.id == savingToRobot }?.let { task ->
+        AlertDialog(
+            onDismissRequest = { savingToRobot = null },
+            title = { Text("Save ${task.name} to the robot?") },
+            text = {
+                Text(
+                    "It stays on the robot after this phone disconnects, under \"Saved on this robot\", and can be started from the robot's screen. " +
+                        "Saving it again updates it there. Deleting it on this phone leaves the robot's copy; deleting it on the robot deletes it here too.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    savingToRobot = null
+                    actions.onSaveTaskToRobot(task.id)
+                }) { Text("SAVE", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { savingToRobot = null }) { Text("Cancel") } },
         )
     }
 
@@ -541,6 +573,9 @@ private fun TaskRow(
     onDelete: () -> Unit,
     isDefault: Boolean,
     onSetDefault: () -> Unit,
+    /** Null: the robot can't keep it (not connected, or an older Robot Controller). */
+    onSaveToRobot: (() -> Unit)? = null,
+    robotSave: RobotSave? = null,
 ) {
     val status = RemoteTheme.status
     // Words on their own lines across the card, START under them: the name never has to squeeze.
@@ -563,6 +598,14 @@ private fun TaskRow(
                 }
                 Text(taskSummary(task), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 fault?.let { Text(it, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = status.warn) }
+                robotSave?.let {
+                    Text(
+                        it.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (it.sending) MaterialTheme.colorScheme.onSurfaceVariant else if (it.ok) status.goodText else status.warn,
+                    )
+                }
             }
             IconButton(onClick = onEdit) {
                 Icon(painterResource(R.drawable.ic_tune), contentDescription = "Edit ${task.name}", modifier = Modifier.size(22.dp))
@@ -596,6 +639,11 @@ private fun TaskRow(
                 Text("START", fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
             }
         }
+        if (onSaveToRobot != null) TextButton(
+            onClick = onSaveToRobot,
+            enabled = robotSave?.sending != true,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Save to robot") }
     }
 }
 

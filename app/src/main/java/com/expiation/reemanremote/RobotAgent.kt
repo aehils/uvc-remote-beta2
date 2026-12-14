@@ -18,6 +18,8 @@ object RobotAgent {
 
     const val INFO_PATH = "/v1/info"
     const val STATE_PATH = "/v1/state"
+    /** The same state pushed about 5 times a second (WebSocket); see [AgentStream]. */
+    const val STREAM_PATH = "/v1/stream"
     const val LAMP_ON_PATH = "/v1/lamp/on"
     const val LAMP_OFF_PATH = "/v1/lamp/off"
     const val LEASE_PATH = "/v1/lease"
@@ -30,6 +32,8 @@ object RobotAgent {
     const val TASK_RESUME_PATH = "/v1/task/resume"
     const val TASK_END_PATH = "/v1/task/end"
     const val ROUTINES_REPLACE_PATH = "/v1/routines/replace"
+    /** One routine kept on the robot itself, there after this phone has gone; the same id again updates it. */
+    const val ROUTINES_SAVE_PATH = "/v1/routines/save"
 
     /** What `task.controller` says for a routine started on the robot's own screen. */
     const val ROBOT_SCREEN = "robot-screen"
@@ -99,6 +103,8 @@ object RobotAgent {
         val charge = o.optJSONObject("charge")
         val task = o.optJSONObject("task")
         val routines = o.optJSONObject("routines")
+        // An agent from before 2026-11-10 has no "trip": nothing to show.
+        val trip = o.optJSONObject("trip")
         AgentStatus(
             api = o.optInt("api", 0),
             lamp = AgentLamp.of(lamp.getString("state")),
@@ -128,6 +134,9 @@ object RobotAgent {
             routinesSync = routines?.has("count") == true,
             routinesRev = routines?.optStringOrNull("rev"),
             deletedRoutineIds = routines?.optJSONArray("deletedIds")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf { id -> id.isNotBlank() } }.toSet() } ?: emptySet(),
+            // 2026-11-10: a robot with two lists holds each phone's apart, and its "rev" is this phone's own.
+            routinesPerPhone = routines?.has("phones") == true,
+            trip = trip?.let { AgentTrip(it.optStringOrNull("goal"), it.optBoolean("toCharger", false), it.optStringOrNull("stoppedByEstop")) },
         )
     }.getOrNull()
 
@@ -182,9 +191,17 @@ object RobotAgent {
         java.security.MessageDigest.getInstance("SHA-256").digest(DisinfectionTask.listToJson(tasks).toByteArray())
             .take(8).joinToString("") { "%02x".format(it) }
 
-    /** POST /v1/routines/replace: this phone's whole list, in place of the last phone's. */
-    fun routinesReplaceJson(tasks: List<DisinfectionTask>, rev: String): String =
-        JSONObject().put("routines", org.json.JSONArray(DisinfectionTask.listToJson(tasks))).put("rev", rev).toString()
+    /**
+     * POST /v1/routines/replace: this phone's whole list. A robot with two lists shows it under "On [name]"
+     * while the phone is connected, apart from its own; an older one puts it in place of the last phone's.
+     */
+    fun routinesReplaceJson(tasks: List<DisinfectionTask>, rev: String, name: String? = null, controller: String? = null): String =
+        JSONObject().put("routines", org.json.JSONArray(DisinfectionTask.listToJson(tasks))).put("rev", rev)
+            .apply { name?.takeIf { it.isNotBlank() }?.let { put("name", it) }; controller?.let { put("controller", it) } }.toString()
+
+    /** POST /v1/routines/save: {task}. */
+    fun routineSaveJson(task: DisinfectionTask): String =
+        JSONObject().put("task", DisinfectionTask.toJson(task)).toString()
 
     fun parseReasons(body: String): List<String> = runCatching {
         val a = JSONObject(body).getJSONArray("reasons")
@@ -307,7 +324,21 @@ data class AgentStatus(
     /** The fingerprint of the list it has ([RobotAgent.routinesRev]); null: none, or changed since. */
     val routinesRev: String? = null,
     val deletedRoutineIds: Set<String> = emptySet(),
+    /**
+     * It keeps its own saved routines and each connected phone's apart (`routines.phones`): [routinesRev]
+     * is this phone's list, gone once the phone has been away. False: an older robot with one list for all.
+     */
+    val routinesPerPhone: Boolean = false,
+    /** The robot's trip, whoever sent it (this phone, another, or the robot's own screen); null from an older agent. */
+    val trip: AgentTrip? = null,
 )
+
+/**
+ * `trip` in /v1/state, from the robot's own navigation results. [goal]: the point it's driving to
+ * now; [toCharger]: on its way to the charger or docking; [stoppedByEstop]: the point a trip was
+ * going to when the e-stop ended it, until it's resumed or cancelled on the robot's screen.
+ */
+data class AgentTrip(val goal: String?, val toCharger: Boolean, val stoppedByEstop: String?)
 
 /**
  * `task` in /v1/state: a routine run by the robot itself. [stage] is the agent's word (`checking`,

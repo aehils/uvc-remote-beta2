@@ -227,6 +227,9 @@ data class DemoStatus(
     val agentRoutines: Boolean = false,
 )
 
+/** How "Save to robot" went for routine [taskId]: [sending] while it goes, then [ok] or not, and [text] to show. */
+data class RobotSave(val taskId: String, val sending: Boolean, val ok: Boolean, val text: String)
+
 /** Everything the screen shows. Immutable; a new one is published on every change. */
 data class RemoteState(
     val demo: Boolean,
@@ -324,6 +327,8 @@ data class RemoteState(
     val routineIncomplete: TaskReport? = null,
     /** The Robot Controller (see [RobotAgent]); null for a robot never seen with one. */
     val agent: AgentView? = null,
+    /** The last "Save to robot" ([DriveController.saveTaskToRobot]): which routine, and how it went. */
+    val robotSave: RobotSave? = null,
     /** Why the UV lamps can't come on now, from the Robot Controller, or null. */
     val uvProblem: String? = null,
     /** The run in [uv] is timed by the Robot Controller, not by the phone. */
@@ -378,6 +383,9 @@ data class RemoteState(
 
     /** Saving the robot's spot as a point: connected, standing still, on a map, the existing names known, and no routine under way. */
     val canAddPoint: Boolean get() = connected && !busy && still && !mapping && points is Points.Loaded && !addingPoint && taskRun == null
+
+    /** A routine can be saved on the robot itself: its Robot Controller answers and keeps its own list apart from phones'. */
+    val canSaveToRobot: Boolean get() = agent?.reachable == true && agent.status?.routinesPerPhone == true
 
     /**
      * The drive interlock: connected, e-stop known and released, no step running, robot still,
@@ -506,6 +514,8 @@ class DriveController(
     robotName: String? = null,
     /** This phone, to the Robot Controller: only the phone that started a lamp run can renew its lease. */
     private val phoneId: String = "phone",
+    /** This phone's name, shown on the robot's screen over its routines ("On <name>"); null: the robot says "the connected phone". */
+    private val phoneName: String? = null,
     /**
      * Finds the Robot Controller (see [AgentFinder]): the robot's hostname, DEMO or not, and
      * the address it last answered at. Null: never search.
@@ -521,6 +531,12 @@ class DriveController(
     private val saveAgentToken: (hostname: String, token: String?) -> Unit = { _, _ -> },
     /** How the phone talks to a Robot Controller found at an address ("ip:port"); tests give fakes. */
     private val agentApi: (address: String) -> RobotApi = { RobotApi(it) },
+    /**
+     * Opens the Robot Controller's live stream ([AgentStream.open]); its states replace reading
+     * `/v1/state`, which goes on only while nothing fresh comes. Null (tests, by default): poll only.
+     * Never for the in-app DEMO fake.
+     */
+    private val agentStream: ((address: String, token: String?, clock: () -> Long) -> AgentFeed)? = null,
     /** The Activity log, saved to a file by the app (see [ActivityLog]); in memory only by default. */
     private val activityLog: ActivityLog = ActivityLog(),
 ) {
@@ -614,6 +630,9 @@ class DriveController(
     // This phone's routines owed to the Robot Controller: on every (re)connection and after each change (see [sendRoutines]).
     private var routinesOwed = true
     private var routinesSending = false
+    /** The list a robot turned away (4xx): not sent again until it changes, or the phone connects again. */
+    private var routinesRefusedRev: String? = null
+    private var robotSave: RobotSave? = null
     private var routinesSentAt = Long.MIN_VALUE / 2
     // The Robot Controller's MAP_CHANGING fault, last seen: when it clears, the map in use is read again at once.
     private var robotMapChanging = false
@@ -686,6 +705,13 @@ class DriveController(
     private var agentStatus: AgentStatus? = null
     private var agentReachable = false
     private var agentOkAt = 0L
+    // The live stream ([agentStream]) to [feedFor], opened with [feedToken]; reopened when either changes or it ends.
+    private var feed: AgentFeed? = null
+    private var feedFor: AgentTarget? = null
+    private var feedToken: String? = null
+    private var feedOpenedAt = Long.MIN_VALUE / 2
+    // The last state was pushed (true) or polled (false): logged when it changes.
+    private var feedInUse = false
     private var agentSetAt = 0L
     private var agentRun: AgentRun? = null
     private var agentSearchJob: Job? = null
@@ -2275,6 +2301,7 @@ class DriveController(
     private fun forgetAgent() {
         agentSearchJob?.cancel()
         agentSearchJob = null
+        closeStream()
         agentTarget = null
         agentInfo = null
         agentStatus = null
@@ -2289,8 +2316,8 @@ class DriveController(
 
     /**
      * Reads the Robot Controller about 5 times a second, and renews this phone's lease on its run every
-     * [AGENT_LEASE_MS]. Runs as long as [pollLoop], in the background too. A live stream will
-     * replace the reading here, and only here.
+     * [AGENT_LEASE_MS]. Runs as long as [pollLoop], in the background too. The state comes from the
+     * live stream when one is open ([keepStream]); `GET /v1/state` only while it isn't fresh.
      */
     private suspend fun agentLoop() = coroutineScope {
         launch {
@@ -2302,6 +2329,7 @@ class DriveController(
         while (isActive) {
             val started = now()
             maybeFindAgent()
+            agentTarget.let { if (it == null) closeStream() else keepStream(it) }
             agentTarget?.let {
                 readAgent(it)
                 sendLowBattery(it)
@@ -2309,6 +2337,32 @@ class DriveController(
             }
             delay((AGENT_POLL_MS - (now() - started)).coerceAtLeast(0))
         }
+    }
+
+    /**
+     * The live stream to [t], open when it can be: a real robot (not the in-app fake), opened again
+     * with the new token after pairing, and at most every [AGENT_STREAM_RETRY_MS] after one ends.
+     */
+    private fun keepStream(t: AgentTarget) {
+        val open = agentStream
+        if (open == null || t.inApp) return closeStream()
+        val token = t.api.token
+        val f = feed
+        if (f != null && f.isOpen && feedFor === t && feedToken == token) return
+        if (f != null && (feedFor !== t || feedToken != token)) closeStream()
+        val n = now()
+        if (n - feedOpenedAt < AGENT_STREAM_RETRY_MS) return
+        feed?.close()
+        feedOpenedAt = n
+        feedFor = t
+        feedToken = token
+        feed = open(t.address, token, now)
+    }
+
+    private fun closeStream() {
+        feed?.close()
+        feed = null
+        feedFor = null
     }
 
     /** Each renewal on its own: one stuck on bad Wi-Fi mustn't hold up the next. */
@@ -2373,6 +2427,7 @@ class DriveController(
     }
 
     private fun useAgent(t: AgentTarget, info: AgentInfo?) {
+        closeStream()
         agentTarget = t
         t.api.token = tokenFor(t)
         pairStep = PairStep.Idle
@@ -2407,12 +2462,20 @@ class DriveController(
             }
             if (info != null) agentInfo = info
         }
-        val r = t.api.get(RobotAgent.STATE_PATH)
+        // Pushed and fresh: that, read as of when it came (a state from before an ON's yes must not count
+        // as after it). Otherwise ask, as before the stream.
+        val pushed = feed?.takeIf { feedFor === t }?.latest?.takeIf { now() - it.at <= AGENT_STREAM_FRESH_MS }
+        val r = if (pushed != null) RobotApi.Result(true, 200, pushed.json, null) else t.api.get(RobotAgent.STATE_PATH)
         if (agentTarget !== t) return
+        val stateAt = pushed?.at ?: askedAt
         val status = if (r.ok) RobotAgent.parseState(r.body) else null
         val n = now()
+        if (status != null && (pushed != null) != feedInUse) {
+            feedInUse = pushed != null
+            logDetail(if (feedInUse) "Robot Controller: live stream" else "Robot Controller: reading its state (no stream)")
+        }
         if (status != null) {
-            if (!agentReachable) routinesOwed = true
+            if (!agentReachable) { routinesOwed = true; routinesRefusedRev = null }
             if (!agentReachable) log(if (agentOkAt == 0L) "Connected to the Robot Controller" else "The Robot Controller answers again")
             agentReachable = true
             agentGaveUp = false
@@ -2425,7 +2488,7 @@ class DriveController(
                 modeStale = true // a map chosen on the robot's own screen: read the one in use now, not at the next round
                 log(if (changing) "The robot is changing its map" else "The robot's map change is over")
             }
-            onAgentStatus(status, askedAt)
+            onAgentStatus(status, stateAt)
         } else if (!agentReachable || n - agentOkAt >= AGENT_LOST_MS) {
             if (agentReachable) {
                 agentReachable = false
@@ -2697,7 +2760,7 @@ class DriveController(
     private fun keepToken(t: AgentTarget, token: String?) {
         t.api.token = token
         if (token == null) agentInfoAt = Long.MIN_VALUE / 2 // refused for want of a token: is pairing on now?
-        else routinesOwed = true // paired: what a token was refused for goes again
+        else { routinesOwed = true; routinesRefusedRev = null } // paired: what a token was refused for goes again
         if (t.inApp) { demoAgentToken = token; return }
         val n = robotName ?: return
         if (token == null) agentTokens.remove(n) else agentTokens[n] = token
@@ -2851,17 +2914,26 @@ class DriveController(
     }
 
     /**
-     * This phone's saved routines to the Robot Controller, so its own screen can start them: the
-     * whole list, in place of the last phone's. Only when owed (connected again, a routine saved or
-     * deleted, paired), never just because the lists differ, or two phones would take turns
-     * overwriting each other. Nothing goes when the robot already has this list (the same `rev`).
+     * This phone's saved routines to the Robot Controller, so its own screen can start them.
+     *
+     * A robot with two lists ([AgentStatus.routinesPerPhone], 2026-11-10) keeps them under "On
+     * <this phone>", apart from its own saved ones, until the phone has been away a while; its `rev`
+     * is this phone's own. So the list goes whenever that `rev` isn't this list's: connected again, a
+     * routine changed, or the robot let it go. No other phone's list is touched.
+     *
+     * An older robot keeps one phone's list, the last one sent: only when owed (connected again, a
+     * routine saved or deleted, paired), never just because the lists differ, or two phones would
+     * take turns overwriting each other. Nothing goes when the robot already has this list.
      */
     private fun sendRoutines(t: AgentTarget) {
         val s = agentStatus
         val at = now()
-        if (!routinesOwed || routinesSending || !agentReachable || s == null || !s.routinesSync || at - routinesSentAt < SETTING_RETRY_MS) return
+        if (routinesSending || !agentReachable || s == null || !s.routinesSync || at - routinesSentAt < SETTING_RETRY_MS) return
         val list = tasks
         val rev = RobotAgent.routinesRev(list)
+        if (s.routinesPerPhone) {
+            if (s.routinesRev == rev || routinesRefusedRev == rev) { routinesOwed = false; return }
+        } else if (!routinesOwed) return
         if (s.routinesRev == rev) {
             routinesOwed = false
             logDetail("routines: the robot has this phone's ${list.size} already")
@@ -2870,7 +2942,7 @@ class DriveController(
         routinesSending = true
         routinesSentAt = at
         scope.launch {
-            val r = t.api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(list, rev))
+            val r = t.api.post(RobotAgent.ROUTINES_REPLACE_PATH, RobotAgent.routinesReplaceJson(list, rev, phoneName, phoneId))
             routinesSending = false
             when {
                 r.ok -> {
@@ -2880,6 +2952,7 @@ class DriveController(
                 r.httpCode in 400..499 -> {
                     if (r.httpCode == 401) keepToken(t, null)
                     routinesOwed = false
+                    routinesRefusedRev = rev
                     log("Routines refused by the robot: " + RobotAgent.parseReasons(r.body).joinToString("; "))
                 }
                 else -> logDetail("routines not sent yet: ${r.error}")
@@ -3100,6 +3173,43 @@ class DriveController(
         log("Task \"${t.name}\" saved: ${t.stops.size} point(s), ${t.uvMinutes} min of UV")
         routinesOwed = true
         publish()
+    }
+
+    /**
+     * "Save to robot": the routine [id] kept on the robot itself (`POST /v1/routines/save`), under
+     * "Saved on this robot" on its screen, there after this phone has gone. Saving it again updates
+     * it there. Deleting it here leaves the robot's copy. Nothing moves.
+     */
+    fun saveTaskToRobot(id: String) {
+        val task = tasks.firstOrNull { it.id == id } ?: return
+        val t = agentTarget
+        if (robotSave?.sending == true) return
+        if (t == null || !agentReachable) {
+            robotSave = RobotSave(id, sending = false, ok = false, text = "Not connected to the robot.")
+            publish()
+            return
+        }
+        robotSave = RobotSave(id, sending = true, ok = false, text = "Saving on the robot…")
+        publish()
+        scope.launch {
+            val r = t.api.post(RobotAgent.ROUTINES_SAVE_PATH, RobotAgent.routineSaveJson(task))
+            robotSave = when {
+                r.ok -> {
+                    log("Saved on the robot: ${task.name}")
+                    RobotSave(id, sending = false, ok = true, text = "Saved on the robot")
+                }
+                r.httpCode == 401 -> {
+                    keepToken(t, null)
+                    RobotSave(id, sending = false, ok = false, text = "Pair this phone with the robot first.")
+                }
+                r.httpCode in 400..499 -> RobotAgent.parseReasons(r.body).joinToString("; ").let {
+                    log("Not saved on the robot: $it")
+                    RobotSave(id, sending = false, ok = false, text = it)
+                }
+                else -> RobotSave(id, sending = false, ok = false, text = "The robot didn't answer. Try again.")
+            }
+            publish()
+        }
     }
 
     /** Not the task under way. */
@@ -4031,6 +4141,7 @@ class DriveController(
         taskReport = taskReport,
         routineIncomplete = incompleteReport,
         agent = agentView(),
+        robotSave = robotSave,
         uvProblem = agentProblem(),
         uvByAgent = agentRun != null,
     )
@@ -4173,6 +4284,8 @@ class DriveController(
 
         // ---- The Robot Controller (see RobotAgent).
         const val AGENT_POLL_MS = 200L              // its state, about 5 times a second
+        const val AGENT_STREAM_FRESH_MS = 1_000L    // a pushed state older than this: ask with GET /v1/state instead
+        const val AGENT_STREAM_RETRY_MS = 3_000L    // a stream that ended is opened again after this
         const val AGENT_LEASE_MS = 2_000L           // renewed this often; it gives up on the phone after 5 s
         const val AGENT_LOST_MS = 3_000L            // no answer this long: the run ends here too
         const val AGENT_SEARCH_MS = 10_000L         // looked for this often while it doesn't answer
