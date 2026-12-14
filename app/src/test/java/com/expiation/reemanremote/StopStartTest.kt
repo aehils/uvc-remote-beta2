@@ -12,9 +12,9 @@ import org.junit.Test
 import java.util.Random
 
 /**
- * The failure of 2026-11-10: phone-run routines ended at their first point without lighting. The
- * robot was still settling after its trip, the lamp start was refused or cancelled, and one failed
- * start ended the whole routine. And STOP / OFF waited behind a slow lamp ON. DEMO robot, virtual time.
+ * From the failure of 2026-11-10: STOP / OFF waited behind a slow lamp ON. (Its other half, a
+ * routine's lamps refused while the robot settled, is the robot's now: routines run there.) DEMO
+ * robot, virtual time.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class StopStartTest {
@@ -40,59 +40,6 @@ class StopStartTest {
     private fun log(c: DriveController) = c.state.value.log.reversed().joinToString("\n")
     private fun agent(c: DriveController) = c.demoRobot.agent!!
     private fun TestScope.ns(ms: Long) = (currentTime + ms) * 1_000_000
-
-    private fun TestScope.oneStop(c: DriveController): String {
-        val a = (c.state.value.points as Points.Loaded).list.first().name
-        c.saveTask(DisinfectionTask("", "Ward", listOf(TaskStop(a, 1)), delaySeconds = 15, whenDone = WhenDone.STAY))
-        c.startTask(c.state.value.tasks.single().id)
-        return a
-    }
-
-    @Test
-    fun aRobotSettlingAfterItsTripStillGetsItsLamps() = runTest {
-        val c = ready()
-        oneStop(c)
-        waitFor(c) { it.taskRun?.stage == TaskStage.Travelling }
-        waitFor(c) { it.preparing }
-        assertEquals("Preparing task", com.expiation.reemanremote.ui.rightNow(c.state.value).headline)
-        c.demoRobot.twitchUntil = ns(4_000) // turns a little on the spot for 4 s
-        waitFor(c, maxMs = 60_000) { it.uv is Uv.On || it.taskRun == null }
-        assertTrue(log(c), c.state.value.uv is Uv.On)
-        waitFor(c, maxMs = 120_000) { it.taskRun == null }
-        assertTrue(log(c), c.state.value.taskReport!!.good)
-    }
-
-    @Test
-    fun aTwitchInTheCountdownDoesNotEndTheRun() = runTest {
-        val c = ready()
-        oneStop(c)
-        waitFor(c, maxMs = 60_000) { it.uv is Uv.Countdown }
-        c.demoRobot.twitchUntil = ns(1_000)
-        waitFor(c, maxMs = 60_000) { it.uv is Uv.On || it.taskRun == null }
-        assertTrue(log(c), c.state.value.uv is Uv.On)
-    }
-
-    @Test
-    fun aRefusedLampStartIsTriedAgainNotTheEndOfTheRoutine() = runTest {
-        val c = ready()
-        agent(c).refuseLampOns = 1
-        oneStop(c)
-        waitFor(c, maxMs = 90_000) { it.uv is Uv.On || it.taskRun == null }
-        assertTrue(log(c), c.state.value.uv is Uv.On)
-        assertTrue(log(c), "UV didn't start" in log(c))
-    }
-
-    @Test
-    fun aStopThatNeverLightsIsLeftOutAndReported() = runTest {
-        val c = ready()
-        agent(c).refuseLampOns = 1_000
-        val a = oneStop(c)
-        waitFor(c, maxMs = 200_000) { it.taskRun == null }
-        val r = c.state.value.taskReport!!
-        assertEquals(log(c), listOf(a), r.results.map { it.point })
-        assertFalse(r.good)
-        assertFalse(c.demoRobot.isUvOn)
-    }
 
     @Test
     fun offIsNotHeldUpBehindASlowLampOn() = runTest {

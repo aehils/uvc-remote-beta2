@@ -142,8 +142,8 @@ class AgentRunTest {
         advanceTimeBy(20_000)
         assertNull(c.state.value.uv)
         assertFalse(lit(c))
-        // A route test keeps its lamps off, so it needs no Robot Controller.
-        assertNull(c.state.value.routeTestProblem)
+        // A route test keeps its lamps off, but the robot runs it, so it waits for the Robot Controller too.
+        assertEquals(DriveController.CANT_REACH_AGENT, c.state.value.routeTestProblem)
         c.demoToggleAgent()
         waitFor(c, maxMs = 3_000) { it.canDisinfect }
     }
@@ -415,11 +415,10 @@ class AgentRunTest {
         c.loadPoints()
         waitFor(c) { it.points is Points.Loaded }
         val (a, b) = firstPoints(c, 2)
-        c.demoToggleRoutinesOnRobot()
         waitFor(c, maxMs = 1_000) { it.agent?.status?.routinesUnlocked == true }
         c.saveTask(DisinfectionTask("", "Ward", listOf(TaskStop(a, 1), TaskStop(b, 1)), delaySeconds = 15, whenDone = WhenDone.STAY))
         c.startTask(c.state.value.tasks.single().id)
-        waitFor(c) { it.taskOnRobot && it.taskRun?.stage == TaskStage.Travelling }
+        waitFor(c) { it.taskRun != null && it.taskRun?.stage == TaskStage.Travelling }
         assertFalse(c.state.value.taskElsewhere)
         assertEquals(a, c.state.value.taskRun!!.stop.point)
         assertFalse("GO is locked while the robot runs it", c.state.value.canNavigate)
@@ -442,7 +441,6 @@ class AgentRunTest {
         c.loadPoints()
         waitFor(c) { it.points is Points.Loaded }
         val (a) = firstPoints(c, 1)
-        c.demoToggleRoutinesOnRobot()
         waitFor(c, maxMs = 1_000) { it.agent?.status?.routinesUnlocked == true }
         c.saveTask(DisinfectionTask("", "Ward", listOf(TaskStop(a, 1)), delaySeconds = 15, whenDone = WhenDone.STAY))
         c.startTask(c.state.value.tasks.single().id)
@@ -464,13 +462,12 @@ class AgentRunTest {
         c.loadPoints()
         waitFor(c) { it.points is Points.Loaded }
         val names = firstPoints(c, 2)
-        c.demoToggleRoutinesOnRobot()
         waitFor(c, maxMs = 1_000) { it.agent?.status?.routinesUnlocked == true }
         val theirs = DisinfectionTask("other-1", "Theatre 2", names.map { TaskStop(it, 1) }, delaySeconds = 15)
         val points = (c.state.value.points as Points.Loaded).list
         val started = c.demoRobot.handle("POST", RobotAgent.TASK_START_PATH, RobotAgent.taskStartJson(theirs, points, null, "req-other", "phone-other"))!!
         assertEquals(200, started.code)
-        waitFor(c, maxMs = 1_000) { it.taskOnRobot }
+        waitFor(c, maxMs = 1_000) { it.taskRun != null }
         val s = c.state.value
         assertTrue(s.taskElsewhere)
         assertEquals("Theatre 2", s.taskRun!!.task.name)
@@ -493,12 +490,11 @@ class AgentRunTest {
         c.loadPoints()
         waitFor(c) { it.points is Points.Loaded }
         val (a, b) = firstPoints(c, 2)
-        c.demoToggleRoutinesOnRobot()
         waitFor(c, maxMs = 1_000) { it.agent?.status?.routinesUnlocked == true }
         c.saveTask(DisinfectionTask("", "Ward", listOf(TaskStop(a, 1), TaskStop(b, 1)), delaySeconds = 15, whenDone = WhenDone.STAY))
         c.startTask(c.state.value.tasks.single().id)
         // The DEMO robot doesn't drive: still, lamps off, on its way. Not a pause.
-        waitFor(c) { it.taskOnRobot && it.taskRun?.stage == TaskStage.Travelling && it.still && !it.busy }
+        waitFor(c) { it.taskRun != null && it.taskRun?.stage == TaskStage.Travelling && it.still && !it.busy }
         val s = c.state.value
         assertTrue("the old interlock alone would let it drive", s.canDrive)
         assertFalse(s.canDriveByHand)
@@ -519,15 +515,35 @@ class AgentRunTest {
     }
 
     @Test
-    fun withRoutinesLockedOnTheRobotThePhoneRunsThemAsBefore() = runTest {
+    fun withRoutinesLockedOnTheRobotNoRoutineStartsAndThePhoneSaysWhy() = runTest {
+        val c = ready()
+        c.loadPoints()
+        waitFor(c) { it.points is Points.Loaded }
+        c.demoRobot.agent!!.routinesUnlocked = false
+        waitFor(c, maxMs = 1_000) { it.agent?.status?.routinesUnlocked == false }
+        c.saveTask(DisinfectionTask("", "Ward", listOf(TaskStop(firstPoints(c, 1).single(), 1)), delaySeconds = 15, whenDone = WhenDone.STAY))
+        val task = c.state.value.tasks.single()
+        assertEquals("Routines are locked on this robot.", c.state.value.taskProblem(task))
+        c.startTask(task.id)
+        advanceTimeBy(1_000)
+        assertNull("the phone never runs one itself", c.state.value.taskRun)
+        assertNull(agentState(c).task)
+        assertTrue(log(c), logged(c, "not started: Routines are locked on this robot."))
+    }
+
+    @Test
+    fun noRoutineStartsWithoutTheRobotController() = runTest {
         val c = ready()
         c.loadPoints()
         waitFor(c) { it.points is Points.Loaded }
         c.saveTask(DisinfectionTask("", "Ward", listOf(TaskStop(firstPoints(c, 1).single(), 1)), delaySeconds = 15, whenDone = WhenDone.STAY))
-        c.startTask(c.state.value.tasks.single().id)
-        assertNotNull(c.state.value.taskRun)
-        assertFalse(c.state.value.taskOnRobot)
-        assertNull(agentState(c).task)
+        c.demoToggleAgent()
+        waitFor(c, maxMs = 30_000) { it.agent?.reachable == false }
+        val task = c.state.value.tasks.single()
+        assertEquals(c.state.value.uvProblem, c.state.value.taskProblem(task))
+        c.startTask(task.id)
+        advanceTimeBy(1_000)
+        assertNull(c.state.value.taskRun)
     }
 
     @Test
@@ -552,7 +568,7 @@ class AgentRunTest {
     }
 
     @Test
-    fun pausingATaskKeepsTheTimeTheAgentHadGiven() = runTest {
+    fun pausingATaskKeepsTheTimeLeft() = runTest {
         val c = ready()
         c.loadPoints()
         waitFor(c) { it.points is Points.Loaded }
@@ -564,7 +580,6 @@ class AgentRunTest {
         c.pauseTask()
         waitFor(c, maxMs = 3_000) { it.taskRun?.stage == TaskStage.Paused }
         val run = c.state.value.taskRun!!
-        assertTrue("given ${run.uvDoneMs}", run.uvDoneMs in 19_000..21_500)
         assertTrue("left ${run.uvLeftMs}", run.uvLeftMs!! in 38_500..41_000)
         advanceTimeBy(5_000)
         assertFalse(lit(c))
